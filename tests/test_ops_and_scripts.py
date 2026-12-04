@@ -749,6 +749,151 @@ class PicoRestartTests(unittest.TestCase):
             self.assertTrue(all("-T" in line for line in mv_calls), f"Unexpected fallback mv without -T: {mv_calls}")
 
 
+@unittest.skipIf(os.name == "nt", "Requires POSIX shell/awk")
+@unittest.skipUnless(shutil.which("sh") and shutil.which("awk"), "Requires sh and awk in PATH")
+class PicoBootBatterySimulationTests(unittest.TestCase):
+    """Regression tests for the v0.19-v0.20 boot loop on battery-less hosts.
+
+    docker/pico-boot.sh used to run `dumpsys battery set present 1` first. With no battery in the host's
+    /sys/class/power_supply the health HAL reports present=false/level=0/status=UNKNOWN, so that single
+    command made BatteryService see "battery present, 0%, not charging" and request shutdown,battery.
+    """
+
+    BOOT_SCRIPT = REPO_ROOT / "docker" / "pico-boot.sh"
+    BATTERYLESS_HOST = {"present": 0, "level": 0, "status": 1}
+
+    # Mirrors AOSP BatteryService.shouldShutdownLocked(), which is re-evaluated after every `battery set`:
+    # present && level <= 0 && status != CHARGING(2). Always exits 0, like the real dumpsys does even when
+    # the service is missing or the dump times out.
+    FAKE_DUMPSYS = r"""#!/bin/sh
+d="$FAKE_BATTERY_DIR"
+[ "$1" = "battery" ] || exit 0
+if [ "$2" = "set" ]; then
+    case " $FAKE_BATTERY_DROP_SET " in
+        *" $3 "*) exit 0 ;;
+    esac
+    printf '%s\n' "$4" > "$d/$3"
+    if [ "$(cat "$d/present")" != 0 ] && [ "$(cat "$d/level")" -le 0 ] && [ "$(cat "$d/status")" != 2 ]; then
+        printf 'SHUTDOWN after: battery set %s %s\n' "$3" "$4" >> "$d/events"
+    fi
+    exit 0
+fi
+as_bool() { if [ "$(cat "$d/$1")" != 0 ]; then echo true; else echo false; fi; }
+cat <<EOF
+Current Battery Service state:
+  (UPDATES STOPPED -- use 'reset' to restart)
+  AC powered: $(as_bool ac)
+  USB powered: false
+  Wireless powered: false
+  Max charging current: 0
+  Max charging voltage: 0
+  Charge counter: 0
+  status: $(cat "$d/status")
+  health: 1
+  present: $(as_bool present)
+  level: $(cat "$d/level")
+  scale: 100
+  voltage: 0
+  temperature: 0
+EOF
+"""
+
+    def _simulation_body(self) -> str:
+        text = self.BOOT_SCRIPT.read_text(encoding="utf-8")
+        fn_defs = []
+        for name in ("run_keepalive_cmd", "simulate_plugged_full_battery"):
+            m = re.search(rf"{name}\(\)\s*\{{.*?\n\}}", text, re.S)
+            self.assertIsNotNone(m, f"Expected {name}() in {self.BOOT_SCRIPT}")
+            assert m is not None
+            fn_defs.append(m.group(0))
+        return "\n".join(fn_defs) + '\nsimulate_plugged_full_battery\nprintf "RC:%s\\n" "$?"\n'
+
+    def _run_against_fake_battery_service(
+        self, body: str, *, present: int, level: int, status: int, drop_set: str = ""
+    ) -> tuple[dict[str, str], str, str]:
+        """Runs `body` with the fake dumpsys first in PATH; returns (final battery state, shutdown events, stdout)."""
+        with tempfile.TemporaryDirectory(prefix="pico-battery-") as td:
+            td_path = Path(td)
+            bin_dir = td_path / "bin"
+            state_dir = td_path / "state"
+            bin_dir.mkdir()
+            state_dir.mkdir()
+            initial = {"present": present, "level": level, "status": status, "ac": 0}
+            for key, value in initial.items():
+                (state_dir / key).write_text(f"{value}\n", encoding="utf-8")
+            events_file = state_dir / "events"
+            events_file.write_text("", encoding="utf-8")
+            fake = bin_dir / "dumpsys"
+            fake.write_text(self.FAKE_DUMPSYS, encoding="utf-8")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            script = (
+                f'PATH="{bin_dir}{os.pathsep}$PATH"\n'
+                'log() { printf "LOG:%s\\n" "$*"; }\n'
+                'sleep() { :; }\n'
+                f'{body}'
+            )
+            env = os.environ.copy()
+            env["FAKE_BATTERY_DIR"] = str(state_dir)
+            env["FAKE_BATTERY_DROP_SET"] = drop_set
+            proc = subprocess.run(
+                ["sh", "-c", script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r}")
+            state = {key: (state_dir / key).read_text(encoding="utf-8").strip() for key in initial}
+            return state, events_file.read_text(encoding="utf-8"), proc.stdout
+
+    def test_fake_battery_service_flags_the_v019_command_order(self) -> None:
+        # Guards the test double itself: declaring the battery present before raising the level must be fatal.
+        old_order = (
+            "dumpsys battery set present 1\n"
+            "dumpsys battery set ac 1\n"
+            "dumpsys battery set status 2\n"
+            "dumpsys battery set level 100\n"
+        )
+        _, events, _ = self._run_against_fake_battery_service(old_order, **self.BATTERYLESS_HOST)
+        self.assertTrue(events.startswith("SHUTDOWN after: battery set present 1\n"), f"events={events!r}")
+
+    def test_batteryless_host_does_not_trigger_low_battery_shutdown(self) -> None:
+        state, events, stdout = self._run_against_fake_battery_service(
+            self._simulation_body(), **self.BATTERYLESS_HOST
+        )
+        self.assertEqual(events, "", f"BatteryService would have shut the container down:\n{events}")
+        self.assertEqual(state, {"present": "1", "level": "100", "status": "2", "ac": "1"})
+        self.assertIn("RC:0", stdout)
+
+    def test_host_with_battery_ends_plugged_in_and_full(self) -> None:
+        cases = [
+            ("not_charging_95_percent", {"present": 1, "level": 95, "status": 4}),
+            ("discharging_3_percent", {"present": 1, "level": 3, "status": 3}),
+            ("empty_battery_slot", {"present": 0, "level": 0, "status": 4}),
+        ]
+        body = self._simulation_body()
+        for label, initial in cases:
+            with self.subTest(case=label):
+                state, events, _ = self._run_against_fake_battery_service(body, **initial)
+                self.assertEqual(events, "", f"BatteryService would have shut the container down:\n{events}")
+                self.assertEqual(state, {"present": "1", "level": "100", "status": "2", "ac": "1"})
+
+    def test_present_is_not_declared_when_level_cannot_be_confirmed(self) -> None:
+        # `battery set` silently had no effect (dumpsys still exits 0): declaring present=1 now would shut down.
+        body = self._simulation_body()
+        for drop_set in ("level", "level status"):
+            with self.subTest(dropped=drop_set):
+                state, events, stdout = self._run_against_fake_battery_service(
+                    body, drop_set=drop_set, **self.BATTERYLESS_HOST
+                )
+                self.assertEqual(events, "", f"BatteryService would have shut the container down:\n{events}")
+                self.assertEqual(state["present"], "0")
+                self.assertIn("LOG:WARN", stdout)
+                self.assertIn("RC:1", stdout)
+
+
 class ShellAndYamlValidationTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "Requires POSIX shell/awk")
     def test_all_shell_scripts_pass_syntax_check(self) -> None:

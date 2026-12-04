@@ -202,12 +202,28 @@ if [ "$pkg_installed" = "1" ]; then
 fi
 
 # ── 3b. Redroid 电源/防息屏/Doze/网络检测加固 ───────────────────────────────
+# 模拟已插电满电状态：Android 的 svc power stayon 仅在系统判定已插电(ac/usb/wireless)时生效。
+# 顺序不可调换：BatteryService 每执行一条 battery set 都会立即重算关机条件，
+# 「present 且 level<=0 且非充电」即发起 shutdown,battery。无电池的宿主机（多数服务器/VPS）上
+# health HAL 上报 present=false/level=0/status=UNKNOWN，先 set present 1 会让容器一启动就关机。
+# 因此先置电量与充电状态，回读确认 level>0 后才声明 present=1
+# （dumpsys 找不到服务或超时也返回 0，退出码不能说明 set 是否生效）。
+simulate_plugged_full_battery() {
+    run_keepalive_cmd dumpsys battery set level 100 || true
+    run_keepalive_cmd dumpsys battery set status 2 || true
+    run_keepalive_cmd dumpsys battery set ac 1 || true
+    _batt_level="$(dumpsys battery 2>/dev/null | awk '$1 == "level:" { print $2; exit }')"
+    case "$_batt_level" in
+        ''|*[!0-9]*|0)
+            log "WARN: 未能确认模拟电量已生效 (level=${_batt_level:-unknown})，跳过 present=1 以免触发低电量关机"
+            return 1
+            ;;
+    esac
+    run_keepalive_cmd dumpsys battery set present 1 || true
+}
+
 log "配置 Redroid 电源、防息屏、Doze 与 Captive Portal ..."
-# 模拟已插电满电状态：Android 的 svc power stayon 仅在系统判定已插电(ac/usb/wireless)时生效
-run_keepalive_cmd dumpsys battery set present 1 || true
-run_keepalive_cmd dumpsys battery set ac 1 || true
-run_keepalive_cmd dumpsys battery set status 2 || true
-run_keepalive_cmd dumpsys battery set level 100 || true
+simulate_plugged_full_battery || true
 # 防止虚拟屏息屏导致 Activity onStop -> QQ 切后台触发 SilenceMsgMgr 主动报静默
 run_keepalive_cmd svc power stayon true || true
 run_keepalive_cmd settings put system screen_off_timeout 2147483647 || true
