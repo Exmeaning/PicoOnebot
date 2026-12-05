@@ -293,12 +293,18 @@ object SystemActions {
         val listener = JSONObject()
         for ((k, v) in MsgListenerProxy.callStats()) listener.put(k, v)
 
+        // 群 / 好友监听器的回调计数:哪些回调会在没人打开对应界面时自发触发,只能靠它在实机上看
+        val contactListener = JSONObject()
+        for ((k, v) in pico.onebot.kernel.ContactListeners.callStats()) contactListener.put(k, v)
+
         return JSONObject()
             .put("version", PicoBoot.VERSION)
             .put("state", KernelGate.state.name)
             .put("uptime_ms", System.currentTimeMillis() - PicoBoot.startedAt)
             .put("kernel", kernel)
             .put("listener_calls", listener)
+            .put("contact_listener_calls", contactListener)
+            .put("dropped_elements", pico.onebot.msg.MsgCodec.droppedElementStats())
             .put("event_queue", EventBus.stats())
             .put("msg_pipeline", MsgPipeline.stats())
             .put("read_reporter", ReadReporter.stats())
