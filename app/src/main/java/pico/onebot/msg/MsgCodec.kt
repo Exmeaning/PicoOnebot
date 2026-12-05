@@ -697,14 +697,21 @@ object MsgCodec {
                 .put("sub_type", "friend")
         }
 
-        body.put(
-            "sender",
-            JSONObject()
-                .put("user_id", senderUin)
-                .put("nickname", nickname(rec))
-                .put("card", rec.sendMemberName ?: "")
-                .put("role", "member")
-        )
+        val sender = JSONObject()
+            .put("user_id", senderUin)
+            .put("nickname", nickname(rec))
+            .put("card", rec.sendMemberName ?: "")
+        if (rec.chatType == 2) {
+            // 记录里没有发送者的群内角色,只能查缓存。**这里不等内核**:没命中就先按 member 发,
+            // 后台补到之后同一个人的下一条消息就是对的(见 GroupMemberStore)。
+            val groupCode = rec.peerUid?.toLongOrNull() ?: peerUin
+            val member = pico.onebot.kernel.GroupMemberStore.resolve(groupCode, rec.senderUid, senderUin)
+            sender.put("role", member?.role ?: pico.onebot.kernel.GroupMemberStore.ROLE_MEMBER)
+                .put("title", member?.title ?: "")
+        } else {
+            sender.put("role", "member")
+        }
+        body.put("sender", sender)
         return body
     }
 }

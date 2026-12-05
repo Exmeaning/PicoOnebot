@@ -321,6 +321,7 @@ object SystemActions {
             .put("media_refs", pico.onebot.media.MediaRefStore.size())
             .put("nick_cache", pico.onebot.kernel.NickStore.stats())
             .put("contacts", pico.onebot.kernel.ContactStore.stats())
+            .put("group_member_cache", pico.onebot.kernel.GroupMemberStore.stats())
             .put("reporter", pico.onebot.net.HttpReporter.stats())
             .put("forward_store", pico.onebot.msg.ForwardStore.size())
             .put("connections", JSONArray(Transport.describe()))

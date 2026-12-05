@@ -104,13 +104,14 @@ object ContactStore {
     }
 
     /** 群成员信息变更的副产物:顺手喂 uid↔uin 和昵称,省掉后面一堆回查。 */
-    fun onMemberInfoChange(map: Any?, expectedEpoch: Long? = null) {
+    fun onMemberInfoChange(groupCode: Long, map: Any?, expectedEpoch: Long? = null) {
         val m = map as? HashMap<*, *> ?: return
         for (v in m.values) {
             if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
             val mi = v as? MemberInfo ?: continue
             UinUidStore.feed(mi.uid, mi.uin)
             NickStore.feedIfAbsent(mi.uid, if (!mi.cardName.isNullOrEmpty()) mi.cardName else mi.nick, expectedEpoch)
+            GroupMemberStore.feed(groupCode, mi, expectedEpoch)
         }
     }
 
@@ -130,6 +131,9 @@ object ContactStore {
         }
         return groups.values.sortedBy { it.groupCode }
     }
+
+    /** 只看已有快照,**绝不**向内核要 —— 给消息管线这种不能等的调用方用。 */
+    fun cachedGroup(code: Long): GroupSimpleInfo? = groups[code]
 
     fun group(code: Long, refresh: Boolean = false): GroupSimpleInfo? {
         if (!refresh) groups[code]?.let { return it }
