@@ -290,7 +290,7 @@ object MsgActions {
                         .put("user_id", uin)
                         .put("nickname", nick)
                         .put("time", rec.msgTime)
-                        .put("content", MsgCodec.formatted(MsgCodec.toSegments(rec.elements, rec)))
+                        .put("content", MsgCodec.formatted(MsgCodec.toSegments(rec.elements, rec, inForward = true)))
                 )
             )
         }

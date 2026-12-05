@@ -58,12 +58,15 @@ object MsgCodec {
 
     // ---------------- 内核 → OneBot ----------------
 
-    fun toSegments(elements: List<MsgElement>?, ctx: MsgRecord? = null): JSONArray {
+    /**
+     * @param inForward 这些元素来自合并转发内部的记录。只影响媒体登记(见 [MediaRefStore.Ref.inForward]),不影响产出的消息段。
+     */
+    fun toSegments(elements: List<MsgElement>?, ctx: MsgRecord? = null, inForward: Boolean = false): JSONArray {
         val arr = JSONArray()
         if (elements == null) return arr
         for (e in elements) {
             val seg = try {
-                elementToSegment(e, ctx)
+                elementToSegment(e, ctx, inForward)
             } catch (t: Throwable) {
                 PicoLog.w("element convert failed type=" + e.elementType, t)
                 null
@@ -73,7 +76,7 @@ object MsgCodec {
         return arr
     }
 
-    private fun elementToSegment(e: MsgElement, ctx: MsgRecord?): JSONObject? = when (e.elementType) {
+    private fun elementToSegment(e: MsgElement, ctx: MsgRecord?, inForward: Boolean): JSONObject? = when (e.elementType) {
         T_TEXT -> {
             val t = e.textElement
             when {
@@ -129,7 +132,7 @@ object MsgCodec {
             val name = it.fileName?.takeIf { n -> n.isNotEmpty() }
                 ?: (it.md5HexStr?.let { m -> m + picExt(it.picType) } ?: "")
             val url = picUrl(it.originImageUrl)
-            remember(ctx, e, T_PIC, it.sourcePath, name, it.fileSize, it.md5HexStr, it.fileUuid, url)
+            remember(ctx, e, T_PIC, it.sourcePath, name, it.fileSize, it.md5HexStr, it.fileUuid, url, inForward)
             seg(
                 "image",
                 JSONObject()
@@ -145,7 +148,7 @@ object MsgCodec {
 
         T_PTT -> e.pttElement?.let {
             val name = it.fileName ?: (it.md5HexStr ?: "")
-            remember(ctx, e, T_PTT, it.filePath, name, it.fileSize, it.md5HexStr, it.fileUuid)
+            remember(ctx, e, T_PTT, it.filePath, name, it.fileSize, it.md5HexStr, it.fileUuid, inForward = inForward)
             seg(
                 "record",
                 JSONObject()
@@ -160,7 +163,7 @@ object MsgCodec {
 
         T_VIDEO -> e.videoElement?.let {
             val name = it.fileName ?: (it.videoMd5 ?: "")
-            remember(ctx, e, T_VIDEO, it.filePath, name, it.fileSize, it.videoMd5, it.fileUuid)
+            remember(ctx, e, T_VIDEO, it.filePath, name, it.fileSize, it.videoMd5, it.fileUuid, inForward = inForward)
             seg(
                 "video",
                 JSONObject()
@@ -175,7 +178,7 @@ object MsgCodec {
 
         T_FILE -> e.fileElement?.let {
             val name = it.fileName ?: ""
-            remember(ctx, e, T_FILE, it.filePath, name, it.fileSize, it.fileMd5, it.fileUuid)
+            remember(ctx, e, T_FILE, it.filePath, name, it.fileSize, it.fileMd5, it.fileUuid, inForward = inForward)
             seg(
                 "file",
                 JSONObject()
@@ -303,12 +306,13 @@ object MsgCodec {
         fileSize: Long,
         md5: String?,
         uuid: String?,
-        url: String = ""
+        url: String = "",
+        inForward: Boolean = false
     ) {
         if (ctx == null || e.elementId == 0L) return
         val ref = MediaRefStore.Ref(
             ctx.chatType, ctx.peerUid ?: "", ctx.msgId, e.elementId,
-            elementType, localPath ?: "", fileName, fileSize, url
+            elementType, localPath ?: "", fileName, fileSize, url, inForward
         )
         MediaRefStore.put(ref, fileName, md5, uuid, e.elementId.toString())
     }
