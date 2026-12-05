@@ -50,8 +50,17 @@ object Config {
 
     data class NormalizedOrigin(val scheme: String, val host: String, val port: Int)
 
+    /**
+     * 当前生效的配置快照(写时复制,发布即整体替换)。
+     * 发布点有七八处(加载、迁移、改密、WebUI 保存、文件编辑……),所以"随配置变化而变化的派生状态"
+     * 统一挂在这个 setter 上,不逐处手工同步 —— `general.logLevel` 以前就是因为没人读而完全不生效。
+     */
     @Volatile
     private var root: JSONObject = JSONObject()
+        set(value) {
+            field = value
+            PicoLog.setMinLevel(str("logLevel", "info"))
+        }
 
     /** config.json 解析失败回退默认配置时置位:强制仅监听 127.0.0.1、禁用 picopico、拒绝覆盖磁盘配置。 */
     @Volatile
