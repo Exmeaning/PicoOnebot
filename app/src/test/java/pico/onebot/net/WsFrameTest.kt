@@ -231,6 +231,44 @@ class WsFrameTest {
     }
 
     @Test
+    fun writeCoalescesHeaderAndPayloadAndKeepsLengthBoundariesCorrect() {
+        class CountingStream : ByteArrayOutputStream() {
+            var writes = 0
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                writes++
+                super.write(b, off, len)
+            }
+
+            override fun write(b: Int) {
+                writes++
+                super.write(b)
+            }
+        }
+
+        // 7 位 / 16 位 / 64 位长度编码的每个边界,加掩码与不加掩码各走一遍
+        for (size in listOf(0, 1, 125, 126, 127, 65_535, 65_536, 16 * 1024, 16 * 1024 + 1, 200_000)) {
+            val payload = ByteArray(size) { (it * 31 + size and 0xFF).toByte() }
+            for (masked in listOf(true, false)) {
+                val out = CountingStream()
+                WsFrame.write(out, WsFrame.OP_BIN, payload, mask = masked)
+
+                // 加掩码的帧和不超过 16 KiB 的帧必须一次写完;更大的不加掩码帧允许帧头、负载各一次
+                val expectedWrites = if (masked || size <= 16 * 1024) 1 else 2
+                assertEquals("size=$size masked=$masked", expectedWrites, out.writes)
+
+                val wire = out.toByteArray()
+                val extLen = if (size < 126) 0 else if (size <= 0xFFFF) 2 else 8
+                assertEquals("size=$size masked=$masked", 2 + extLen + (if (masked) 4 else 0) + size, wire.size)
+
+                val decoded = WsFrame.read(ByteArrayInputStream(wire), requireMask = masked)
+                assertTrue(decoded.fin)
+                assertEquals(WsFrame.OP_BIN, decoded.opcode)
+                assertArrayEquals("size=$size masked=$masked", payload, decoded.payload)
+            }
+        }
+    }
+
+    @Test
     fun closeCodeValidationMatchesRfc6455Ranges() {
         for (valid in listOf(1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 3000, 4000, 4999)) {
             assertTrue("Expected valid close code $valid", WsFrame.isValidCloseCode(valid))
