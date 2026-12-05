@@ -108,43 +108,62 @@ object WsFrame {
         return Frame(opcode, data, fin)
     }
 
-    /** 服务端发帧不加掩码;客户端(反向 WS)必须加掩码。 */
+    /**
+     * 不加掩码的帧,负载不超过这个大小时把帧头和负载拼成一次写。
+     * 更大的负载不值得为了省一次写而整块再拷一份(`get_image` 的 base64 响应能到十几 MB)。
+     */
+    private const val COALESCE_MAX = 16 * 1024
+
+    /**
+     * 服务端发帧不加掩码;客户端(反向 WS)必须加掩码。
+     *
+     * [out] 是没有缓冲的 socket 流,而且连接开了 `TCP_NODELAY`:每调一次 `write` 就是一次系统调用加一个
+     * TCP 段(wss 下是一条独立的 TLS 记录)。所以帧头、扩展长度、掩码键和负载要尽量**一次写出去** ——
+     * 以前拆成 2~4 次写,每条事件乘以每条连接都要付这笔开销。
+     */
     @Throws(IOException::class)
     fun write(out: OutputStream, opcode: Int, payload: ByteArray, mask: Boolean) {
-        val head = ByteArray(2)
-        head[0] = (0x80 or opcode).toByte()
         val len = payload.size
+        val extLen = when {
+            len < 126 -> 0
+            len <= 0xFFFF -> 2
+            else -> 8
+        }
+        val headLen = 2 + extLen + (if (mask) 4 else 0)
+        // 加掩码本来就要拷一份负载,直接拷进同一个数组;不加掩码的小帧也合并,大帧分两次写。
+        val coalesce = mask || len <= COALESCE_MAX
+        val buf = ByteArray(if (coalesce) headLen + len else headLen)
+        buf[0] = (0x80 or opcode).toByte()
         val maskBit = if (mask) 0x80 else 0x00
-        when {
-            len < 126 -> {
-                head[1] = (maskBit or len).toByte()
-                out.write(head)
-            }
-            len <= 0xFFFF -> {
-                head[1] = (maskBit or 126).toByte()
-                out.write(head)
-                out.write(byteArrayOf((len shr 8).toByte(), len.toByte()))
+        when (extLen) {
+            0 -> buf[1] = (maskBit or len).toByte()
+            2 -> {
+                buf[1] = (maskBit or 126).toByte()
+                buf[2] = (len shr 8).toByte()
+                buf[3] = len.toByte()
             }
             else -> {
-                head[1] = (maskBit or 127).toByte()
-                out.write(head)
-                val ext = ByteArray(8)
+                buf[1] = (maskBit or 127).toByte()
                 var v = len.toLong()
-                for (i in 7 downTo 0) {
-                    ext[i] = (v and 0xFF).toByte()
+                for (i in 9 downTo 2) {
+                    buf[i] = (v and 0xFF).toByte()
                     v = v shr 8
                 }
-                out.write(ext)
             }
         }
+        var pos = 2 + extLen
         if (mask) {
             val key = ByteArray(4)
             rng.nextBytes(key)
-            out.write(key)
-            val masked = ByteArray(payload.size)
-            for (i in payload.indices) masked[i] = (payload[i].toInt() xor key[i % 4].toInt()).toByte()
-            out.write(masked)
+            System.arraycopy(key, 0, buf, pos, 4)
+            pos += 4
+            for (i in payload.indices) buf[pos + i] = (payload[i].toInt() xor key[i and 3].toInt()).toByte()
+            out.write(buf)
+        } else if (coalesce) {
+            System.arraycopy(payload, 0, buf, pos, len)
+            out.write(buf)
         } else {
+            out.write(buf)
             out.write(payload)
         }
         out.flush()

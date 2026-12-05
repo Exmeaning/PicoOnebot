@@ -101,8 +101,11 @@ class HttpServer(
 
         val actionThreadSeq = AtomicInteger()
         val connThreadSeq = AtomicInteger()
+        // core 与 max 相等是有意的:ThreadPoolExecutor 只有在队列**塞满**之后才会超过 core 开新线程,
+        // 以前写成 (8, 16, 队列 256) 时 max 实际上形同虚设 —— 8 个慢动作(发送在等限速令牌、
+        // 取媒体在等内核回调)就能让所有连接上的动作排队。空闲线程由 allowCoreThreadTimeOut 回收。
         val actionExecutor = ThreadPoolExecutor(
-            8,
+            16,
             16,
             60L,
             TimeUnit.SECONDS,
