@@ -13,11 +13,11 @@ import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
 import pico.onebot.core.Promise
 import pico.onebot.kernel.ContactStore
+import pico.onebot.kernel.GroupMemberStore
 import pico.onebot.kernel.KernelGate
 import pico.onebot.kernel.NickStore
 import pico.onebot.kernel.UinUidStore
 import pico.onebot.proto.Ob
-import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -232,6 +232,8 @@ object InfoActions {
         val nick = m.nick ?: ""
         // 群名片是弱来源(只对某个群成立),不该覆盖好友备注
         NickStore.feedIfAbsent(m.uid, if (card.isNotEmpty()) card else nick)
+        // 群消息的 sender.role 靠这份缓存;这里已经拿到了现成的资料,顺手喂进去
+        GroupMemberStore.feed(groupCode, m)
         return JSONObject()
             .put("group_id", groupCode)
             .put("user_id", if (m.uin > 0) m.uin else UinUidStore.uin(m.uid))
@@ -254,11 +256,7 @@ object InfoActions {
     }
 
     /** MemberRole 是枚举,取值只可能是 OWNER/ADMIN/MEMBER/STRANGER/UNSPECIFIED。 */
-    private fun role(r: Any?): String = when (r?.toString()?.uppercase(Locale.ROOT)) {
-        "OWNER" -> "owner"
-        "ADMIN" -> "admin"
-        else -> "member"
-    }
+    private fun role(r: Any?): String = GroupMemberStore.roleName(r)
 
     // ---------------- 陌生人 / 好友资料 ----------------
 

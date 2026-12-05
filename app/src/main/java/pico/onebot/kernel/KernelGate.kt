@@ -398,6 +398,7 @@ object KernelGate {
             ContactListeners.reset(oldSession)
             // 名册/昵称/消息管道/发送回执均是当前账号视角,切号必须统一清空
             ContactStore.reset()
+            GroupMemberStore.reset()
             NickStore.reset()
             UinUidStore.reset()
             MsgPipeline.reset()

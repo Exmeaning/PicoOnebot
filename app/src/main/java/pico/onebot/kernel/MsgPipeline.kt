@@ -38,6 +38,12 @@ object MsgPipeline {
     private val noMsgId = AtomicLong()
     private val converted = AtomicLong()
 
+    // 群撤回的操作者取自被撤回记录里的灰条(见 handleUpdate)。这三个计数用来在实机上确认
+    // "撤回更新到达时灰条已经在记录里"这个前提是否成立:with_revoke 长期为 0 就说明没有,修复等于没生效。
+    private val groupRecalls = AtomicLong()
+    private val groupRecallsWithRevoke = AtomicLong()
+    private val groupRecallsByOther = AtomicLong()
+
     @Volatile
     private var running = false
 
@@ -245,19 +251,46 @@ object MsgPipeline {
         EventBus.post(event)
     }
 
+    private fun revokeElementOf(rec: MsgRecord) = try {
+        rec.elements?.firstOrNull { it.elementType == MsgCodec.T_GREY_TIP }?.grayTipElement?.revokeElement
+    } catch (t: Throwable) {
+        null
+    }
+
+    private fun uinOfUid(uid: String?): Long {
+        if (uid.isNullOrEmpty()) return 0L
+        if (uid == KernelGate.selfUid()) return KernelGate.selfUin()
+        return UinUidStore.uin(uid)
+    }
+
     private fun handleUpdate(rec: MsgRecord, epoch: Long) {
         if (epoch != pipelineEpoch.get()) return
         if (rec.recallTime > 0 && markRecalled(rec.msgId)) {
             val entry = MsgIdStore.byMsgId(rec.msgId)
             val messageId = entry?.messageId ?: 0
             val operator = if (rec.senderUin > 0) rec.senderUin else UinUidStore.uin(rec.senderUid)
+            // 群里撤回的人不一定是发消息的人(管理员可以撤别人的)。被撤回的记录里,元素会换成一条灰条,
+            // 上面写着操作者和原发送者;以前两个字段都填记录的发送者,管理员撤回时 operator_id 是错的。
+            // 灰条里拿不到的那一项退回原来的取法。
+            var recallUser = operator
+            var recallOperator = operator
+            if (rec.chatType == 2) {
+                groupRecalls.incrementAndGet()
+                val revoke = revokeElementOf(rec)
+                if (revoke != null) {
+                    groupRecallsWithRevoke.incrementAndGet()
+                    uinOfUid(revoke.origMsgSenderUid).let { if (it > 0L) recallUser = it }
+                    uinOfUid(revoke.operatorUid).let { if (it > 0L) recallOperator = it }
+                    if (recallOperator != recallUser) groupRecallsByOther.incrementAndGet()
+                }
+            }
             if (epoch != pipelineEpoch.get()) return
             val event = Ob.event("notice")
             if (rec.chatType == 2) {
                 event.put("notice_type", "group_recall")
                     .put("group_id", rec.peerUid?.toLongOrNull() ?: rec.peerUin)
-                    .put("user_id", operator)
-                    .put("operator_id", operator)
+                    .put("user_id", recallUser)
+                    .put("operator_id", recallOperator)
                     .put("message_id", messageId)
             } else {
                 event.put("notice_type", "friend_recall")
@@ -328,6 +361,9 @@ object MsgPipeline {
         .put("dropped_junk", droppedJunk.get())
         .put("send_errors", sendErrors.get())
         .put("no_msgid", noMsgId.get())
+        .put("group_recalls", groupRecalls.get())
+        .put("group_recalls_with_revoke", groupRecallsWithRevoke.get())
+        .put("group_recalls_by_other", groupRecallsByOther.get())
         .put("pending", if (running) queue.size else 0)
         .put("dedup_size", synchronized(seen) { seen.size })
         .put("last_recv_at", pico.onebot.core.Counters.lastRecvAt())

@@ -168,7 +168,7 @@ object ContactListeners {
 
             // onMemberInfoChange(groupCode, DataSource, HashMap<uid, MemberInfo>)
             "onMemberInfoChange" ->
-                ContactStore.onMemberInfoChange(args?.getOrNull(2), expectedEpoch)
+                ContactStore.onMemberInfoChange((args?.getOrNull(0) as? Long) ?: 0L, args?.getOrNull(2), expectedEpoch)
         }
     }
 

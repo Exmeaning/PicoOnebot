@@ -16,6 +16,8 @@ import pico.onebot.media.MediaBuilder
 import pico.onebot.media.MediaDownloader
 import pico.onebot.media.MediaFiles
 import pico.onebot.media.MediaRefStore
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * OneBot message segment / CQ 码  ⇄  NT `MsgElement[]`。
@@ -39,6 +41,12 @@ object MsgCodec {
     const val T_ARK = 10
     const val T_MFACE = 11
     const val T_MULTI_FORWARD = 16
+
+    // GrayTipElement.subElementType
+    const val GRAY_SUB_REVOKE = 1
+    const val GRAY_SUB_GROUP = 4
+    const val GRAY_SUB_XML = 12
+    const val GRAY_SUB_JSON = 17
 
     // TextElement.atType
     const val AT_NONE = 0
@@ -211,17 +219,74 @@ object MsgCodec {
             seg("forward", JSONObject().put("id", it.resId ?: ""))
         }
 
-        T_GREY_TIP -> null // 灰条(撤回提示/拍一拍)走 notice,不进 message
+        T_GREY_TIP -> {
+            // 灰条(撤回提示/入群/禁言/拍一拍)不进 message。目前也还没有转成 notice,
+            // 所以先把"到底收到了哪些灰条"记下来:这是判断哪类事件在手表上真的会到达的唯一依据。
+            noteDroppedGrayTip(e, ctx)
+            null
+        }
 
         else -> {
             val md = e.markdownElement?.content
             if (!md.isNullOrEmpty()) {
                 seg("text", JSONObject().put("text", md))
             } else {
+                countDropped("element:type=" + e.elementType)
                 PicoLog.w("unmapped msg element type=" + e.elementType + " msgId=" + (ctx?.msgId ?: 0L))
                 null
             }
         }
+    }
+
+    // ---------------- 被丢弃元素的可观测性 ----------------
+
+    /**
+     * 被丢弃的元素按类别计数,经 `_pico_diagnostics.dropped_elements` 暴露。
+     * logcat 的主缓冲只留得住几分钟,低频出现的灰条靠日志根本等不到,所以必须有累计计数。
+     */
+    private val droppedCounts = ConcurrentHashMap<String, AtomicLong>()
+
+    /** XML/JSON 灰条的 busiId 由服务端下发,键的种类不受我们控制,封顶防止无限增长。 */
+    private const val DROPPED_KEYS_CAP = 256
+
+    private fun countDropped(key: String) {
+        val counter = droppedCounts[key] ?: run {
+            if (droppedCounts.size >= DROPPED_KEYS_CAP) return
+            droppedCounts.getOrPut(key) { AtomicLong() }
+        }
+        counter.incrementAndGet()
+    }
+
+    /** 灰条的类别键:细分到 subElementType,群灰条再带 type,XML/JSON 灰条再带 busiId。 */
+    private fun grayTipKey(e: MsgElement): String {
+        val g = e.grayTipElement ?: return "graytip:null"
+        return when (g.subElementType) {
+            GRAY_SUB_GROUP -> "graytip:group:" + (g.groupElement?.type?.toString() ?: "null")
+            GRAY_SUB_XML -> {
+                val x = g.xmlElement
+                if (x == null) "graytip:xml:null" else "graytip:xml:" + x.busiId + "/" + x.busiType
+            }
+            GRAY_SUB_JSON -> "graytip:json:" + (g.jsonGrayTipElement?.busiId?.toString() ?: "null")
+            else -> "graytip:sub=" + g.subElementType
+        }
+    }
+
+    private fun noteDroppedGrayTip(e: MsgElement, ctx: MsgRecord?) {
+        val key = try {
+            grayTipKey(e)
+        } catch (t: Throwable) {
+            "graytip:unreadable"
+        }
+        countDropped(key)
+        if (PicoLog.debugEnabled) {
+            PicoLog.d("drop " + key + " msgId=" + (ctx?.msgId ?: 0L) + " chat=" + (ctx?.chatType ?: 0))
+        }
+    }
+
+    fun droppedElementStats(): JSONObject {
+        val out = JSONObject()
+        for (k in droppedCounts.keys.sorted()) out.put(k, droppedCounts[k]?.get() ?: 0L)
+        return out
     }
 
     /**
@@ -632,14 +697,21 @@ object MsgCodec {
                 .put("sub_type", "friend")
         }
 
-        body.put(
-            "sender",
-            JSONObject()
-                .put("user_id", senderUin)
-                .put("nickname", nickname(rec))
-                .put("card", rec.sendMemberName ?: "")
-                .put("role", "member")
-        )
+        val sender = JSONObject()
+            .put("user_id", senderUin)
+            .put("nickname", nickname(rec))
+            .put("card", rec.sendMemberName ?: "")
+        if (rec.chatType == 2) {
+            // 记录里没有发送者的群内角色,只能查缓存。**这里不等内核**:没命中就先按 member 发,
+            // 后台补到之后同一个人的下一条消息就是对的(见 GroupMemberStore)。
+            val groupCode = rec.peerUid?.toLongOrNull() ?: peerUin
+            val member = pico.onebot.kernel.GroupMemberStore.resolve(groupCode, rec.senderUid, senderUin)
+            sender.put("role", member?.role ?: pico.onebot.kernel.GroupMemberStore.ROLE_MEMBER)
+                .put("title", member?.title ?: "")
+        } else {
+            sender.put("role", "member")
+        }
+        body.put("sender", sender)
         return body
     }
 }
