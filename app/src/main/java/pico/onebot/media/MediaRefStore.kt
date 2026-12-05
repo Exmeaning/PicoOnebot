@@ -27,7 +27,9 @@ object MediaRefStore {
          * 内层记录的 msgId 不是该会话里的真实消息,`downloadRichMedia` 定位不到、
          * 永不回调。实测那条 rkey 直链能下到一模一样的原文件,所以留着它当回退路径。
          */
-        val url: String = ""
+        val url: String = "",
+        /** 这个媒体是从合并转发内部解出来的。`get_image` 据此决定先走直链(见 [url]),不去白等内核下载超时。 */
+        val inForward: Boolean = false
     )
 
     private val map = LinkedHashMap<String, Ref>(256, 0.75f, false)

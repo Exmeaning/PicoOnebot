@@ -35,6 +35,17 @@ object MediaActions {
         ActionRouter.register("get_media") { p -> fetch(p, "media") }
     }
 
+    private fun viaUrl(ref: MediaRefStore.Ref, kind: String, why: String): File? {
+        val f = try {
+            MediaFiles.resolve(ref.url, ref.fileName)
+        } catch (t: Throwable) {
+            PicoLog.w("url download failed for " + ref.fileName, t)
+            null
+        }
+        if (f != null) PicoLog.i("get_$kind 走$why: " + ref.fileName)
+        return f
+    }
+
     private fun fetch(p: JSONObject, kind: String): JSONObject {
         val key = listOf("file", "file_id", "id", "element_id", "md5")
             .map { MsgCodec.optNonNullString(p, it).trim() }
@@ -57,29 +68,36 @@ object MediaActions {
 
         val thumb = p.optBoolean("thumb", false)
         var kernelErr = ""
-        var f: File? = try {
-            MediaDownloader.fetch(
-                ref.chatType, ref.peerUid, ref.msgId, ref.elementId, ref.localPath, thumb
-            )
-        } catch (t: Throwable) {
-            kernelErr = t.message ?: t.javaClass.simpleName
-            null
-        }
-
-        if (!KernelGate.isEpochCurrent(epoch)) {
-            return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
-        }
+        var f: File? = null
 
         // 合并转发内部的媒体走不通内核下载(内层 msgId 不是会话里的真实消息,永不回调),
         // 但消息里带的那条 rkey 直链是能下到原文件的 —— 实测 md5 与原件一致。
-        if (f == null && ref.url.isNotEmpty()) {
+        // 所以这类媒体有直链时**先**走直链:以前是先等内核下载超时再回退,每张图白等一整个超时。
+        val urlFirst = ref.inForward && ref.url.isNotEmpty()
+        if (urlFirst) {
+            f = viaUrl(ref, kind, "直链优先")
+            if (!KernelGate.isEpochCurrent(epoch)) {
+                return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
+            }
+        }
+
+        if (f == null) {
             f = try {
-                MediaFiles.resolve(ref.url, ref.fileName)
+                MediaDownloader.fetch(
+                    ref.chatType, ref.peerUid, ref.msgId, ref.elementId, ref.localPath, thumb
+                )
             } catch (t: Throwable) {
-                PicoLog.w("url fallback failed for " + ref.fileName, t)
+                kernelErr = t.message ?: t.javaClass.simpleName
                 null
             }
-            if (f != null) PicoLog.i("get_$kind 走直链回退: " + ref.fileName)
+            if (!KernelGate.isEpochCurrent(epoch)) {
+                return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
+            }
+        }
+
+        // 其余媒体保持原来的顺序:内核下载为主,失败了才用直链兜底。
+        if (f == null && !urlFirst && ref.url.isNotEmpty()) {
+            f = viaUrl(ref, kind, "直链回退")
         }
         if (!KernelGate.isEpochCurrent(epoch)) {
             return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
@@ -87,7 +105,7 @@ object MediaActions {
         if (f == null) {
             return Ob.failed(
                 Ob.RC_KERNEL_ERROR,
-                "落地失败: " + kernelErr + (if (ref.url.isEmpty()) "(且无可用直链)" else "(直链回退也失败)")
+                "落地失败: " + kernelErr + (if (ref.url.isEmpty()) "(且无可用直链)" else "(直链也失败)")
             )
         }
 
