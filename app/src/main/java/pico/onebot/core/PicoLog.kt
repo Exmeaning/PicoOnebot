@@ -44,12 +44,45 @@ object PicoLog {
     )
     private val AUTH_SCHEME_REGEX = Regex("(?i)\\b(Bearer|Basic)\\s+([^\"'&,\\s}\\]]+)")
 
+    private const val LV_DEBUG = 0
+    private const val LV_INFO = 1
+    private const val LV_WARN = 2
+    private const val LV_ERROR = 3
+
+    /**
+     * 最低输出级别,对应 `general.logLevel`。低于它的日志在入口就丢:不打码、不进环形缓冲、不写 logcat。
+     * 配置加载完成之前保持 debug,启动最早期的日志不会因为"还不知道级别"而丢。
+     */
+    @Volatile
+    private var minLevel = LV_DEBUG
+
+    /** 热路径上拼接代价不小的 debug 日志先看这个,级别不够就连字符串都不必拼。 */
+    val debugEnabled: Boolean get() = minLevel <= LV_DEBUG
+
+    /** 由 [Config] 在每次发布新配置时调用;认不出的值按 info 处理(与配置默认值一致)。 */
+    fun setMinLevel(name: String?) {
+        minLevel = when (name?.trim()?.lowercase(Locale.ROOT)) {
+            "debug" -> LV_DEBUG
+            "warn" -> LV_WARN
+            "error" -> LV_ERROR
+            else -> LV_INFO
+        }
+    }
+
+    private fun levelOf(level: String): Int = when (level) {
+        "debug" -> LV_DEBUG
+        "warn" -> LV_WARN
+        "error" -> LV_ERROR
+        else -> LV_INFO
+    }
+
     fun d(msg: String) = write("debug", msg, null)
     fun i(msg: String) = write("info", msg, null)
     fun w(msg: String, t: Throwable? = null) = write("warn", msg, t)
     fun e(msg: String, t: Throwable? = null) = write("error", msg, t)
 
     private fun write(level: String, msg: String, t: Throwable?) {
+        if (levelOf(level) < minLevel) return
         val maskedMsg = mask(msg)
         val safe = if (t != null) {
             val maskedErr = mask(t.message ?: "")

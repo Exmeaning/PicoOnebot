@@ -50,8 +50,17 @@ object Config {
 
     data class NormalizedOrigin(val scheme: String, val host: String, val port: Int)
 
+    /**
+     * 当前生效的配置快照(写时复制,发布即整体替换)。
+     * 发布点有七八处(加载、迁移、改密、WebUI 保存、文件编辑……),所以"随配置变化而变化的派生状态"
+     * 统一挂在这个 setter 上,不逐处手工同步 —— `general.logLevel` 以前就是因为没人读而完全不生效。
+     */
     @Volatile
     private var root: JSONObject = JSONObject()
+        set(value) {
+            field = value
+            PicoLog.setMinLevel(str("logLevel", "info"))
+        }
 
     /** config.json 解析失败回退默认配置时置位:强制仅监听 127.0.0.1、禁用 picopico、拒绝覆盖磁盘配置。 */
     @Volatile
@@ -131,13 +140,23 @@ object Config {
             return
         }
 
-        val migratedFromV1 = parsed.optInt("version", 0) < 2
+        // v1 是扁平结构(host / port / access_token / reverse_ws …),v2 才有 webui / network / general 这些嵌套对象。
+        // 只看 version 字段的话,手工编辑时删掉或写错它(比如写成 "v2")会让一份完整的 v2 配置被当成 v1
+        // 迁移:网络配置与 WebUI 密码全部回到默认值并立刻覆盖磁盘。所以 version 不合法时再按形态确认一次。
+        val declaredVersion = parsed.optInt("version", 0)
+        val migratedFromV1 = declaredVersion < 2 && !looksLikeV2(parsed)
         val next = if (migratedFromV1) migrateV1(parsed) else JSONObject(parsed.toString())
+        val versionRepaired = !migratedFromV1 && declaredVersion < 2
+        if (versionRepaired) {
+            PicoLog.w("config has v2 layout but a missing/invalid \"version\" field; keeping it as v2 instead of resetting")
+            next.put("version", 2)
+        }
         val beforeNormalize = next.toString()
         fillDefaults(next)
         val dirSanitized = sanitizeWebuiDir(next)
         val importedFromExternal = !hasInternal && source == external
-        val needsPersist = importedFromExternal || migratedFromV1 || dirSanitized || next.toString() != beforeNormalize
+        val needsPersist = importedFromExternal || migratedFromV1 || versionRepaired || dirSanitized ||
+            next.toString() != beforeNormalize
 
         if (needsPersist) {
             try {
@@ -164,6 +183,10 @@ object Config {
             }
         }
     }
+
+    /** v2 独有的嵌套对象任意出现一个,就不可能是扁平的 v1。 */
+    private fun looksLikeV2(o: JSONObject): Boolean =
+        o.optJSONObject("network") != null || o.optJSONObject("webui") != null || o.optJSONObject("general") != null
 
     private fun enterCorruptRecoveryMode(source: File, rawText: String?) {
         backupCorruptConfig(source)

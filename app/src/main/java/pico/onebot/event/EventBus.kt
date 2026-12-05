@@ -64,7 +64,7 @@ object EventBus {
                 val hasConsumers = wsDelivered || hasHttpConsumer
                 if (hasConsumers) {
                     delivered.incrementAndGet()
-                    if (!isMeta) PicoLog.d("event -> " + brief(e))
+                    if (!isMeta && PicoLog.debugEnabled) PicoLog.d("event -> " + brief(e))
                 } else {
                     noConsumer.incrementAndGet()
                     if (!isMeta) {

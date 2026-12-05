@@ -199,7 +199,7 @@ object MsgPipeline {
         // 放它过去就会变成一条 user_id=0、message=[] 的垃圾事件,还白占一个 message_id。
         if ((rec.elements?.size ?: 0) == 0) {
             droppedJunk.incrementAndGet()
-            PicoLog.d("drop empty record " + digest(rec))
+            if (PicoLog.debugEnabled) PicoLog.d("drop empty record " + digest(rec))
             return
         }
         if (rec.msgId == 0L) noMsgId.incrementAndGet()
@@ -210,11 +210,11 @@ object MsgPipeline {
             markSeen(rec.msgId)
             return
         }
-        PicoLog.d((if (isSelf) "self " else "recv ") + digest(rec))
+        if (PicoLog.debugEnabled) PicoLog.d((if (isSelf) "self " else "recv ") + digest(rec))
 
         val body = MsgCodec.toMessageBody(rec) ?: run {
             droppedJunk.incrementAndGet()
-            PicoLog.d("drop empty decoded record " + digest(rec))
+            if (PicoLog.debugEnabled) PicoLog.d("drop empty decoded record " + digest(rec))
             return
         }
         if (epoch != pipelineEpoch.get()) return
