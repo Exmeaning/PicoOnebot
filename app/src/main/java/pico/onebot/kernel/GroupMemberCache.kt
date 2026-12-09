@@ -19,7 +19,11 @@ class GroupMemberCache(
     private val pendingCap: Int
 ) {
 
-    class Member(val role: String, val title: String, internal val atNs: Long)
+    /**
+     * @param nick 成员的 QQ 昵称(不是群名片)。实时群消息的 `sendNickName` 是空的,
+     *   `sender.nickname` 要靠这里补;拿不到时为空串。
+     */
+    class Member(val role: String, val title: String, internal val atNs: Long, val nick: String = "")
 
     /** [member] 可能是陈旧的;[scheduled] 为 true 表示这次读取新排进了一个待查项,调用方该去唤醒查询线程。 */
     class Lookup(val member: Member?, val scheduled: Boolean)
@@ -40,9 +44,9 @@ class GroupMemberCache(
     private var pendingCount = 0
 
     @Synchronized
-    fun put(group: Long, uid: String, role: String, title: String, nowNs: Long) {
+    fun put(group: Long, uid: String, role: String, title: String, nowNs: Long, nick: String = "") {
         if (group <= 0L || uid.isEmpty()) return
-        members[Key(group, uid)] = Member(role, title, nowNs)
+        members[Key(group, uid)] = Member(role, title, nowNs, nick)
     }
 
     @Synchronized

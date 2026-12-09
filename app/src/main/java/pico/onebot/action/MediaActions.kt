@@ -36,6 +36,12 @@ object MediaActions {
     }
 
     private fun viaUrl(ref: MediaRefStore.Ref, kind: String, why: String): File? {
+        // 直链来自收到的消息内容,登记时已按腾讯媒体 CDN 白名单过滤;这里再挡一次,
+        // 防止以后别的登记路径漏了过滤,让伪造的直链经 get_image 去请求内网地址
+        if (!pico.onebot.msg.CodecRules.isTrustedMediaUrl(ref.url)) {
+            PicoLog.w("get_$kind 跳过不可信直链: " + ref.fileName)
+            return null
+        }
         val f = try {
             MediaFiles.resolve(ref.url, ref.fileName)
         } catch (t: Throwable) {
@@ -47,21 +53,44 @@ object MediaActions {
     }
 
     private fun fetch(p: JSONObject, kind: String): JSONObject {
-        val key = listOf("file", "file_id", "id", "element_id", "md5")
+        val keys = listOf("file", "file_id", "id", "element_id", "md5")
             .map { MsgCodec.optNonNullString(p, it).trim() }
-            .firstOrNull { it.isNotEmpty() }
-            ?: return Ob.failed(Ob.RC_BAD_PARAM, "需要 file / file_id / element_id")
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (keys.isEmpty()) return Ob.failed(Ob.RC_BAD_PARAM, "需要 file / file_id / element_id")
+        val key = keys[0]
 
         val epoch = KernelGate.currentEpoch()
         if (!KernelGate.isEpochCurrent(epoch)) {
             return Ob.notReady("get_$kind")
         }
 
-        val ref = MediaRefStore.get(key)
-            ?: return Ob.failed(
+        // 按原来的优先级逐个键试,第一个唯一命中的为准。以前只看第一个非空键:上游同时给了
+        // file(原始文件名)和 file_id 时,文件名一旦查不到或重名,唯一的 file_id 反而没机会用上。
+        var ref: MediaRefStore.Ref? = null
+        var ambiguous: MediaRefStore.Lookup.Ambiguous? = null
+        for (k in keys) {
+            when (val r = MediaRefStore.lookup(k)) {
+                is MediaRefStore.Lookup.Hit -> {
+                    ref = r.ref
+                    break
+                }
+                is MediaRefStore.Lookup.Ambiguous -> if (ambiguous == null) ambiguous = r
+                MediaRefStore.Lookup.Miss -> Unit
+            }
+        }
+        if (ref == null) {
+            if (ambiguous != null) {
+                return Ob.failed(
+                    Ob.RC_BAD_PARAM,
+                    "文件名 $key 对应 " + ambiguous.count + " 个不同的媒体(不同会话重名),请改用消息段里的 file_id"
+                )
+            }
+            return Ob.failed(
                 Ob.RC_BAD_PARAM,
                 "该媒体不在本实例的记录里(只有本次运行期间收到过的才查得到): $key"
             )
+        }
         if (!KernelGate.isEpochCurrent(epoch)) {
             return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
         }

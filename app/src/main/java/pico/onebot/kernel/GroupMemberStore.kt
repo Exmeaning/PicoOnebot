@@ -11,7 +11,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 群成员的角色 / 头衔缓存。
+ * 群成员的角色 / 头衔 / 昵称缓存。
+ *
+ * 昵称是后加的:实时群消息记录里 `sendNickName` 为空,`sender.nickname` 只能靠这里的 `MemberInfo.nick` 补。
  *
  * 存在的理由:`MsgRecord` 里**没有**发送者在群里的角色,而 OneBot 群消息的 `sender.role` 是上游插件
  * 做权限判断的依据(只有管理员能用的指令之类)。以前这个字段写死成 `member`。
@@ -69,7 +71,7 @@ object GroupMemberStore {
             core.remove(groupCode, uid)
             return
         }
-        core.put(groupCode, uid, roleName(m.role), m.memberSpecialTitle ?: "", System.nanoTime())
+        core.put(groupCode, uid, roleName(m.role), m.memberSpecialTitle ?: "", System.nanoTime(), m.nick ?: "")
     }
 
     /**
