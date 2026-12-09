@@ -501,7 +501,7 @@ object Config {
         if (!g.has("forwardMergeHeader") || g.isNull("forwardMergeHeader")) g.put("forwardMergeHeader", "〔合并转发〕")
         if (!g.has("mediaBaseUrl") || g.isNull("mediaBaseUrl")) g.put("mediaBaseUrl", "")
         if (!g.has("mediaBase64Limit") || g.isNull("mediaBase64Limit")) g.put("mediaBase64Limit", 4L * 1024 * 1024)
-        if (!g.has("media_download_timeout_ms") || g.isNull("media_download_timeout_ms")) g.put("media_download_timeout_ms", 120000L)
+        if (!g.has("media_download_timeout_ms") || g.isNull("media_download_timeout_ms")) g.put("media_download_timeout_ms", 300000L)
         if (!g.has("sendRatePerSec") || g.isNull("sendRatePerSec")) g.put("sendRatePerSec", 5)
         if (!g.has("kernelCallTimeoutMs") || g.isNull("kernelCallTimeoutMs")) g.put("kernelCallTimeoutMs", 30000)
         if (!g.has("reverse_reconnect_min_ms") || g.isNull("reverse_reconnect_min_ms")) g.put("reverse_reconnect_min_ms", 3000)
@@ -1249,10 +1249,12 @@ object Config {
     /**
      * URL 媒体下载(含重定向各跳)的总时长上限。readTimeout 只管两次读之间的空闲,
      * 慢速源能借此无限期占住共享动作池,所以要有总上限。下限 10 秒防止误配成"什么都下不完",
-     * 上限 30 分钟防止配成几乎无限而失去意义。
+     * 上限 30 分钟防止配成几乎无限而失去意义。默认 300 秒而不是更短:100MB 封顶的视频
+     * 走慢速/跨境链路(约 0.35MB/s)也能下完,不让升级后原本能发的大文件开始超时;
+     * 对慢速源而言 5 分钟也足以把线程还给动作池。
      */
     val mediaDownloadTimeoutMs: Long
-        get() = long("media_download_timeout_ms", 120_000L).coerceIn(10_000L, 30L * 60L * 1000L)
+        get() = long("media_download_timeout_ms", 300_000L).coerceIn(10_000L, 30L * 60L * 1000L)
     val eventQueueSize: Int get() = int("event_queue_size", 8192).coerceIn(16, 65536)
     val sendRatePerSec: Int get() = int("sendRatePerSec", 5)
     val autoMarkRead: Boolean get() = bool("autoMarkRead", true)

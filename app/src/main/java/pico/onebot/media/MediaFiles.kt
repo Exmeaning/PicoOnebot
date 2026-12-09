@@ -477,10 +477,11 @@ object MediaFiles {
                 try {
                     val n = try {
                         conn.inputStream.use { ins -> FileOutputStream(tmp).use { copyLimited(ins, it, deadline) } }
-                    } catch (e: IOException) {
-                        // 看门狗 disconnect 打断阻塞读时这里拿到的是 SocketException 之类,换成可识别的超时错误;
-                        // 临时文件由下面的 finally 删除
-                        if (deadline.isExpired()) throw deadline.timeoutError()
+                    } catch (e: Throwable) {
+                        // 看门狗 disconnect 打断阻塞读时这里拿到的通常是 SocketException 之类,Android 的
+                        // OkHttp 实现偶尔也会抛非 IOException;已超时就换成可识别的超时错误。
+                        // ResolveError(如超过大小上限)本身已可识别,原样抛出。临时文件由下面的 finally 删除
+                        if (e !is ResolveError && deadline.isExpired()) throw deadline.timeoutError()
                         throw e
                     }
                     if (n <= 0L) {
@@ -584,6 +585,9 @@ object MediaFiles {
                 }
             } catch (t: Throwable) {
                 conn.disconnect()
+                // 看门狗断开时,Android 的 OkHttp 实现在某些状态下抛的不是 IOException
+                // (如 IllegalStateException);已超时就统一成"下载超时",错误文案才可识别
+                if (deadline.isExpired()) throw deadline.timeoutError()
                 throw t
             }
         }
