@@ -11,7 +11,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 群成员的角色 / 头衔缓存。
+ * 群成员的角色 / 头衔 / 昵称缓存。
+ *
+ * 昵称是后加的:实时群消息记录里 `sendNickName` 为空,`sender.nickname` 只能靠这里的 `MemberInfo.nick` 补。
  *
  * 存在的理由:`MsgRecord` 里**没有**发送者在群里的角色,而 OneBot 群消息的 `sender.role` 是上游插件
  * 做权限判断的依据(只有管理员能用的指令之类)。以前这个字段写死成 `member`。
@@ -43,6 +45,15 @@ object GroupMemberStore {
 
     private val core = GroupMemberCache(CAPACITY, REFRESH_AFTER_NS, RETRY_AFTER_NS, PENDING_CAP)
 
+    /**
+     * uid → QQ 昵称(不是群名片)。角色缓存只存角色/头衔,而 get_stranger_info 查非好友时内核常回空壳,
+     * 群成员资料里的昵称是手表上能拿到的唯一来源;名片只对某个群成立,不能冒充昵称,所以单独存。
+     */
+    private const val NICK_CAP = 20_000
+    private val nicks = object : LinkedHashMap<String, String>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > NICK_CAP
+    }
+
     private val wake = Semaphore(0)
     private val workerStarted = AtomicBoolean(false)
 
@@ -69,7 +80,15 @@ object GroupMemberStore {
             core.remove(groupCode, uid)
             return
         }
-        core.put(groupCode, uid, roleName(m.role), m.memberSpecialTitle ?: "", System.nanoTime())
+        core.put(groupCode, uid, roleName(m.role), m.memberSpecialTitle ?: "", System.nanoTime(), m.nick ?: "")
+        val nick = m.nick
+        if (!nick.isNullOrEmpty()) synchronized(nicks) { nicks[uid] = nick }
+    }
+
+    /** 群成员资料里见过的 QQ 昵称,只读缓存;没见过返回空串。 */
+    fun nickOf(uid: String?): String {
+        if (uid.isNullOrEmpty()) return ""
+        return synchronized(nicks) { nicks[uid] } ?: ""
     }
 
     /**
@@ -100,6 +119,7 @@ object GroupMemberStore {
     /** 会话丢失/切号:在途的待查项对旧会话才有意义,一并清掉。 */
     fun reset() {
         core.clear()
+        synchronized(nicks) { nicks.clear() }
         PicoLog.d("group member store reset")
     }
 

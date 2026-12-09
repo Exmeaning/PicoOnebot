@@ -71,7 +71,7 @@ object Config {
     private var corruptRecoveryToken: String? = null
 
     @Volatile
-    private var corruptFallbackSecrets: Map<String, Pair<String?, String?>> = emptyMap()
+    private var corruptFallbackSecrets: Map<String, CorruptConnSecret> = emptyMap()
 
     @Volatile
     private var corruptRecoveredWebuiCreds: Pair<String, String>? = null
@@ -252,7 +252,13 @@ object Config {
         return i
     }
 
-    /** 提取单个 `{ ... }` 块内顶层(depth == 0)的 `"id"` / `"token"` / `"secret"` 字符串字段(反转义后)。 */
+    /**
+     * 损坏配置里按连接 id 抠出来的密钥,连同当时的 url 一起留着:
+     * 还原掩码时要核对目标地址没被改过(见 [MaskedSecretGuard])。
+     */
+    private class CorruptConnSecret(val token: String?, val secret: String?, val url: String?)
+
+    /** 提取单个 `{ ... }` 块内顶层(depth == 0)的 `"id"` / `"token"` / `"secret"` / `"url"` 字符串字段(反转义后)。 */
     private fun extractObjectSecretFields(raw: String, start: Int, endExclusive: Int): Map<String, String> {
         val fields = HashMap<String, String>(4)
         var idx = start + 1
@@ -275,7 +281,7 @@ object Config {
                         if (look < endExclusive && raw[look] == '"') {
                             val valClose = findJsonStringEnd(raw, look)
                             if (valClose in (look + 1) until endExclusive) {
-                                if (key == "id" || key == "token" || key == "secret") {
+                                if (key == "id" || key == "token" || key == "secret" || key == "url") {
                                     val decoded = unescapeJsonString(raw.substring(look + 1, valClose))
                                     if (decoded != null) {
                                         fields[key] = decoded
@@ -307,7 +313,7 @@ object Config {
         raw: String,
         start: Int,
         endExclusive: Int,
-        out: MutableMap<String, Pair<String?, String?>>
+        out: MutableMap<String, CorruptConnSecret>
     ) {
         val fields = extractObjectSecretFields(raw, start, endExclusive)
         val id = fields["id"] ?: return
@@ -315,13 +321,13 @@ object Config {
         val token = fields["token"]?.takeIf { it.isNotEmpty() && it != REDACTED_MASK }
         val secret = fields["secret"]?.takeIf { it.isNotEmpty() && it != REDACTED_MASK }
         if (token != null || secret != null) {
-            out[id] = token to secret
+            out[id] = CorruptConnSecret(token, secret, fields["url"])
         }
     }
 
     /** 尽量从损坏的 config.json 原始文本中提取连接 id -> (token, secret),供修复保存时还原 "***" 掩码。 */
-    private fun extractCorruptConnectionSecrets(raw: String): Map<String, Pair<String?, String?>> {
-        val out = HashMap<String, Pair<String?, String?>>()
+    private fun extractCorruptConnectionSecrets(raw: String): Map<String, CorruptConnSecret> {
+        val out = HashMap<String, CorruptConnSecret>()
         val braceStack = ArrayDeque<Int>()
         var i = 0
         while (i < raw.length) {
@@ -495,6 +501,7 @@ object Config {
         if (!g.has("forwardMergeHeader") || g.isNull("forwardMergeHeader")) g.put("forwardMergeHeader", "〔合并转发〕")
         if (!g.has("mediaBaseUrl") || g.isNull("mediaBaseUrl")) g.put("mediaBaseUrl", "")
         if (!g.has("mediaBase64Limit") || g.isNull("mediaBase64Limit")) g.put("mediaBase64Limit", 4L * 1024 * 1024)
+        if (!g.has("media_download_timeout_ms") || g.isNull("media_download_timeout_ms")) g.put("media_download_timeout_ms", 300000L)
         if (!g.has("sendRatePerSec") || g.isNull("sendRatePerSec")) g.put("sendRatePerSec", 5)
         if (!g.has("kernelCallTimeoutMs") || g.isNull("kernelCallTimeoutMs")) g.put("kernelCallTimeoutMs", 30000)
         if (!g.has("reverse_reconnect_min_ms") || g.isNull("reverse_reconnect_min_ms")) g.put("reverse_reconnect_min_ms", 3000)
@@ -1145,12 +1152,17 @@ object Config {
 
     /**
      * 把 `GET /api/pico/config` 或文件管理器回退脱敏下发过的 `"***"` 掩码原样还原成当前真值。
+     *
+     * 反向 WS / HTTP 上报连接只有 url 没变才还原:否则拿到连接 id 的人改个 url 就能让服务端
+     * 把真实 token/secret 发到自己的地址(详见 [MaskedSecretGuard])。目标变了却仍提交掩码时
+     * 抛 [IllegalArgumentException],调用方会转成 400 校验错误。
      */
     private fun restoreMaskedConnectionSecrets(
         incoming: JSONObject,
         current: JSONObject,
-        corruptFallback: Map<String, Pair<String?, String?>> = emptyMap()
+        corruptFallback: Map<String, CorruptConnSecret> = emptyMap()
     ) {
+        val errors = ArrayList<String>()
         for (key in SECRET_CONNECTION_ARRAYS) {
             val inArr = incoming.optJSONArray(key) ?: continue
             val curArr = current.optJSONArray(key)
@@ -1166,22 +1178,34 @@ object Config {
                 val item = inArr.optJSONObject(i) ?: continue
                 val id = item.optString("id", "")
                 val old = byId[id]
-                val fallbackPair = corruptFallback[id]
+                val fallback = corruptFallback[id]
+                val newUrl = if (item.isNull("url")) null else item.optString("url", "")
                 for (field in arrayOf("token", "secret")) {
-                    if (!item.isNull(field) && item.optString(field, "") == REDACTED_MASK) {
-                        val oldValue = old?.takeIf { !it.isNull(field) }?.optString(field, "")
-                            ?.takeIf { it.isNotEmpty() }
-                            ?: (if (field == "token") fallbackPair?.first else fallbackPair?.second)
-                            ?: ""
-                        if (oldValue.isNotEmpty()) {
-                            item.put(field, oldValue)
-                        } else {
-                            PicoLog.w("connection " + id.ifEmpty { "?" } + ": '" + field + "' 是掩码且无可还原的旧值,按原样保存")
-                        }
+                    if (item.isNull(field) || item.optString(field, "") != REDACTED_MASK) continue
+                    val fromOld = old?.takeIf { !it.isNull(field) }?.optString(field, "")
+                        ?.takeIf { it.isNotEmpty() }
+                    // 旧值从哪来,目标地址就跟哪一份比 —— 不能拿 A 的密钥配 B 的地址做核对
+                    val oldValue: String
+                    val oldUrl: String?
+                    if (old != null && fromOld != null) {
+                        oldValue = fromOld
+                        oldUrl = if (old.isNull("url")) null else old.optString("url", "")
+                    } else {
+                        oldValue = (if (field == "token") fallback?.token else fallback?.secret) ?: ""
+                        oldUrl = fallback?.url
+                    }
+                    if (oldValue.isEmpty()) {
+                        PicoLog.w("connection " + id.ifEmpty { "?" } + ": '" + field + "' 是掩码且无可还原的旧值,按原样保存")
+                    } else if (!MaskedSecretGuard.mayRestore(key, oldUrl, newUrl)) {
+                        val label = item.optString("name", "").ifEmpty { id.ifEmpty { "$key ${i + 1}" } }
+                        errors.add("连接「$label」的目标地址已修改，" + field + " 不能沿用 \"***\" 掩码，请重新填写")
+                    } else {
+                        item.put(field, oldValue)
                     }
                 }
             }
         }
+        require(errors.isEmpty()) { errors.joinToString("；") }
     }
 
     // ---------------- 兼容访问器(签名不变) ----------------
@@ -1222,6 +1246,15 @@ object Config {
     }
 
     val kernelTimeoutMs: Long get() = long("kernelCallTimeoutMs", 30000).coerceAtLeast(1000L)
+    /**
+     * URL 媒体下载(含重定向各跳)的总时长上限。readTimeout 只管两次读之间的空闲,
+     * 慢速源能借此无限期占住共享动作池,所以要有总上限。下限 10 秒防止误配成"什么都下不完",
+     * 上限 30 分钟防止配成几乎无限而失去意义。默认 300 秒而不是更短:100MB 封顶的视频
+     * 走慢速/跨境链路(约 0.35MB/s)也能下完,不让升级后原本能发的大文件开始超时;
+     * 对慢速源而言 5 分钟也足以把线程还给动作池。
+     */
+    val mediaDownloadTimeoutMs: Long
+        get() = long("media_download_timeout_ms", 300_000L).coerceIn(10_000L, 30L * 60L * 1000L)
     val eventQueueSize: Int get() = int("event_queue_size", 8192).coerceIn(16, 65536)
     val sendRatePerSec: Int get() = int("sendRatePerSec", 5)
     val autoMarkRead: Boolean get() = bool("autoMarkRead", true)

@@ -353,6 +353,10 @@ class HttpServer(
                 val origin = headers["origin"]
                 val secFetchSite = headers["sec-fetch-site"]?.trim()?.lowercase(Locale.ROOT)
                 val enforceOrigin = !allowCors || (role == Role.ONEBOT && serverToken.isBlank())
+                if (role == Role.ONEBOT && serverToken.isBlank() && !tokenlessHostAllowed(headers)) {
+                    writeText(out, 403, "text/plain", "forbidden host", corsOrigin, varyOrigin)
+                    return
+                }
                 if (enforceOrigin) {
                     if (origin != null && !isAllowedOrigin(origin, headers["host"])) {
                         writeText(out, 403, "text/plain", "forbidden origin", corsOrigin, varyOrigin)
@@ -398,8 +402,11 @@ class HttpServer(
                     serveLogStream(sock, ins, out, headers, auth.sessionToken, auth.authEpoch)
                     return
                 }
-                if (!authorized(headers, query)) {
-                    writeText(out, 401, "text/plain", "unauthorized", corsOrigin, varyOrigin)
+                // OneBot 11 鉴权:没带 token 回 401,带了但不对回 403
+                val wsAuth = checkAuth(headers, query)
+                if (wsAuth != HttpRules.Auth.OK) {
+                    val st = HttpRules.authFailStatus(wsAuth)
+                    writeText(out, st, "text/plain", if (st == 401) "unauthorized" else "forbidden", corsOrigin, varyOrigin)
                     return
                 }
                 serveWebSocket(sock, ins, out, path, headers)
@@ -763,6 +770,10 @@ class HttpServer(
                 // 无 token 的本机 OneBot HTTP 监听必须拦截跨站浏览器 CSRF 请求
                 val origin = headers["origin"]
                 val secFetchSite = headers["sec-fetch-site"]?.trim()?.lowercase(Locale.ROOT)
+                if (!tokenlessHostAllowed(headers)) {
+                    writeText(out, 403, "application/json", Ob.failed(1403, "forbidden host").toString(), corsOrigin, varyOrigin)
+                    return
+                }
                 if (origin != null && !isAllowedOrigin(origin, headers["host"])) {
                     writeText(out, 403, "application/json", Ob.failed(1403, "forbidden cross-origin request").toString(), corsOrigin, varyOrigin)
                     return
@@ -772,8 +783,11 @@ class HttpServer(
                     return
                 }
             }
-            if (!authorized(headers, query)) {
-                writeText(out, 401, "application/json", Ob.failed(1403, "unauthorized").toString(), corsOrigin, varyOrigin)
+            // OneBot 11 HTTP 鉴权:没带 token 回 401,带了但不对回 403(以前一律 401)
+            val httpAuth = checkAuth(headers, query)
+            if (httpAuth != HttpRules.Auth.OK) {
+                val st = HttpRules.authFailStatus(httpAuth)
+                writeText(out, st, "application/json", Ob.failed(1403, if (st == 401) "unauthorized" else "forbidden").toString(), corsOrigin, varyOrigin)
                 return
             }
             val needsUnauthSlot = serverToken.isBlank() && method != "GET" && hasRequestBody(headers)
@@ -790,7 +804,7 @@ class HttpServer(
                 when {
                     body.isNotEmpty() && (headers["content-type"] ?: "").lowercase(Locale.ROOT).contains("json") ->
                         JSONObject(String(body, Charsets.UTF_8))
-                    body.isNotEmpty() -> mapToJson(parseQuery(String(body, Charsets.UTF_8)))
+                    body.isNotEmpty() -> formOrSniffedJson(String(body, Charsets.UTF_8))
                     else -> mapToJson(query)
                 }
             } catch (e: JSONException) {
@@ -926,29 +940,60 @@ class HttpServer(
         return try {
             val req = JSONObject(text)
             val action = req.optString("action", "")
-            if (action.isEmpty()) return null
-            val params = req.optJSONObject("params") ?: JSONObject()
+            if (action.isEmpty()) {
+                // 对端发来的是事件或动作响应(没有 action 很正常),回它一个失败只会制造互相回包的环,照旧忽略
+                if (req.has("post_type") || (req.has("status") && req.has("retcode"))) return null
+                // 其余缺 action 的请求以前直接不回包,调用方只能干等到自己超时;现在明确回参数错误并带回 echo
+                return withEcho(Ob.failed(Ob.RC_BAD_PARAM, "missing action"), req)
+            }
+            val rawParams = if (req.isNull("params")) null else req.opt("params")
+            val params = when (rawParams) {
+                null -> JSONObject()
+                is JSONObject -> rawParams
+                // params 写成数组/字符串等时以前静默当 {},动作拿着空参数去跑,错得更隐蔽
+                else -> return withEcho(Ob.failed(Ob.RC_BAD_PARAM, "params must be a JSON object"), req)
+            }
             val resp = ActionRouter.call(action, params)
-            if (req.has("echo")) resp.put("echo", req.get("echo"))
-            resp
+            withEcho(resp, req)
         } catch (t: Throwable) {
             PicoLog.w("bad action payload: " + t.message)
             Ob.failed(10001, "invalid request: " + t.message)
         }
     }
 
-    private fun constantTimeEquals(a: String, b: String): Boolean =
-        MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
-
-    private fun authorized(headers: Map<String, String>, query: Map<String, String>): Boolean {
-        val token = serverToken
-        if (token.isEmpty()) return true
-        val auth = headers["authorization"] ?: ""
-        if (auth.startsWith("Bearer ", ignoreCase = true) && constantTimeEquals(auth.substring(7), token)) return true
-        if (auth.isNotEmpty() && constantTimeEquals(auth, token)) return true
-        val q = query["access_token"]
-        return q != null && constantTimeEquals(q, token)
+    /**
+     * 非 JSON Content-Type 的请求体:`curl -d '{...}'` 默认带 x-www-form-urlencoded,以前按表单拆,
+     * 参数全丢。体以 `{` 开头且确实能解析成 JSON 对象时按 JSON 收;解析不了仍走原来的表单解析,
+     * 不因此新增 4xx,既有表单客户端行为不变。
+     */
+    private fun formOrSniffedJson(text: String): JSONObject {
+        if (HttpRules.looksLikeJsonObject(text)) {
+            try {
+                return JSONObject(text)
+            } catch (_: JSONException) {
+            }
+        }
+        return mapToJson(parseQuery(text))
     }
+
+    private fun withEcho(resp: JSONObject, req: JSONObject): JSONObject {
+        if (req.has("echo")) resp.put("echo", req.get("echo"))
+        return resp
+    }
+
+    private fun authorized(headers: Map<String, String>, query: Map<String, String>): Boolean =
+        checkAuth(headers, query) == HttpRules.Auth.OK
+
+    private fun checkAuth(headers: Map<String, String>, query: Map<String, String>): HttpRules.Auth =
+        HttpRules.checkToken(serverToken, headers["authorization"], query["access_token"])
+
+    /**
+     * 空 token 的回环监听防 DNS rebinding:只校验 Origin==Host 不够 —— 被 rebinding 的页面
+     * 对浏览器来说就是同源的(Host 是攻击者域名、解析到 127.0.0.1),Origin 与 Host 天然一致。
+     * 所以额外要求 Host 必须是回环名/地址或本监听自己绑定的地址,攻击者域名一律 403。
+     */
+    private fun tokenlessHostAllowed(headers: Map<String, String>): Boolean =
+        HttpRules.isTrustedTokenlessHost(headers["host"], host) { Config.isLoopbackHost(it) }
 
     private fun isJsonContentType(contentType: String?): Boolean {
         if (contentType.isNullOrBlank()) return false
@@ -1003,29 +1048,7 @@ class HttpServer(
         }
     }
 
-    private fun parseHostHeader(raw: String): Pair<String, Int?>? {
-        val s = raw.trim()
-        if (s.isEmpty()) return null
-        if (s.startsWith("[")) {
-            val end = s.indexOf(']')
-            if (end <= 1) return null
-            val host = s.substring(1, end).lowercase(Locale.ROOT)
-            val rest = s.substring(end + 1)
-            if (rest.isEmpty()) return host to null
-            if (!rest.startsWith(":")) return null
-            val p = rest.substring(1).toIntOrNull() ?: return null
-            if (p !in 1..65535) return null
-            return host to p
-        }
-        val colon = s.lastIndexOf(':')
-        if (colon > 0 && s.indexOf(':') == colon) {
-            val host = s.substring(0, colon).lowercase(Locale.ROOT)
-            val p = s.substring(colon + 1).toIntOrNull() ?: return null
-            if (p !in 1..65535) return null
-            return host to p
-        }
-        return s.lowercase(Locale.ROOT) to null
-    }
+    private fun parseHostHeader(raw: String): Pair<String, Int?>? = HttpRules.parseHostHeader(raw)
 
     private fun parseStrictContentLength(raw: String): Long {
         if (raw.isEmpty() || !raw.all { it in '0'..'9' }) {
@@ -1330,5 +1353,76 @@ class HttpServer(
         } catch (t: Throwable) {
             PicoLog.d("http write failed: " + t.message)
         }
+    }
+}
+
+/** 与 Android / Config 无关的纯判定逻辑,单独拎出来便于 JVM 单测。 */
+internal object HttpRules {
+
+    enum class Auth { OK, MISSING, MISMATCH }
+
+    fun constantTimeEquals(a: String, b: String): Boolean =
+        MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+
+    /**
+     * OneBot 11 鉴权:区分"没带凭证"(401)与"带了但不对"(403)。
+     * 接受 `Authorization: Bearer <t>`、裸 `Authorization: <t>` 与 `?access_token=<t>`(与原逻辑一致)。
+     */
+    fun checkToken(token: String, authorization: String?, queryToken: String?): Auth {
+        if (token.isEmpty()) return Auth.OK
+        val auth = authorization ?: ""
+        if (auth.startsWith("Bearer ", ignoreCase = true) && constantTimeEquals(auth.substring(7), token)) return Auth.OK
+        if (auth.isNotEmpty() && constantTimeEquals(auth, token)) return Auth.OK
+        if (queryToken != null && constantTimeEquals(queryToken, token)) return Auth.OK
+        val provided = auth.isNotBlank() || !queryToken.isNullOrEmpty()
+        return if (provided) Auth.MISMATCH else Auth.MISSING
+    }
+
+    fun authFailStatus(a: Auth): Int = if (a == Auth.MISSING) 401 else 403
+
+    /** 请求体去掉前导空白(含 BOM)后以 `{` 开头,才值得尝试按 JSON 对象解析。 */
+    fun looksLikeJsonObject(text: String): Boolean {
+        for (ch in text) {
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\uFEFF') continue
+            return ch == '{'
+        }
+        return false
+    }
+
+    /**
+     * 空 token 监听允许的 Host:回环名/地址,或监听自己绑定的地址(通配地址不算)。
+     * 没带 Host 的放行:浏览器(DNS rebinding 的唯一载体)总会带 Host,缺 Host 的只可能是 HTTP/1.0 等非浏览器客户端。
+     */
+    fun isTrustedTokenlessHost(hostHeader: String?, boundHost: String, isLoopback: (String) -> Boolean): Boolean {
+        if (hostHeader.isNullOrBlank()) return true
+        val (name, _) = parseHostHeader(hostHeader) ?: return false
+        if (isLoopback(name)) return true
+        val bound = boundHost.trim().removePrefix("[").removeSuffix("]").lowercase(Locale.ROOT)
+        if (bound.isEmpty() || bound == "0.0.0.0" || bound == "::" || bound == "0:0:0:0:0:0:0:0") return false
+        return name == bound
+    }
+
+    fun parseHostHeader(raw: String): Pair<String, Int?>? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        if (s.startsWith("[")) {
+            val end = s.indexOf(']')
+            if (end <= 1) return null
+            val host = s.substring(1, end).lowercase(Locale.ROOT)
+            val rest = s.substring(end + 1)
+            if (rest.isEmpty()) return host to null
+            if (!rest.startsWith(":")) return null
+            val p = rest.substring(1).toIntOrNull() ?: return null
+            if (p !in 1..65535) return null
+            return host to p
+        }
+        val colon = s.lastIndexOf(':')
+        if (colon > 0 && s.indexOf(':') == colon) {
+            val host = s.substring(0, colon).lowercase(Locale.ROOT)
+            val p = s.substring(colon + 1).toIntOrNull() ?: return null
+            if (p !in 1..65535) return null
+            return host to p
+        }
+        return s.lowercase(Locale.ROOT) to null
     }
 }
