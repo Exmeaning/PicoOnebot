@@ -37,3 +37,13 @@
 | `/opt/pico-onebot/PicoOnebot.apk` | 镜像内置的 APK 安装包文件 |
 | `/system/bin/pico-doctor.sh` | 容器内置系统诊断脚本 |
 | `/system/bin/pico-health.sh` | Docker HEALTHCHECK 探针脚本 |
+
+---
+
+## config.json 调优项（general）
+
+以下项写在 `config.json` 的 `general` 节点下，缺省时按默认值补齐。WebUI 表单里没有的项保存时会原样保留。
+
+| 配置项 | 默认值 | 取值范围 | 说明 |
+| --- | --- | --- | --- |
+| `media_download_timeout_ms` | `120000` | `10000` ~ `1800000` | 发送 `http(s)://` 媒体时，单个 URL 下载（含全部重定向）的总时长上限（毫秒）。超时会断开连接、删除临时文件并返回“下载超时”错误。单次读超时只管两次读之间的空闲，慢速源可以借此无限期占住动作线程池，所以另设总上限。大文件走慢速链路时可适当调大 |

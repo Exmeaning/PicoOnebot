@@ -40,7 +40,10 @@ object MediaBuilder {
     private const val DL_THUMB = 2
     private const val PIC_THUMB_SIZE = 720
 
-    // PttElement.formatType,取自内核枚举 PttFormatType
+    // PttElement.formatType,取自内核枚举 nativeinterface.PttFormatType 的序号:
+    // KAMR=0、KSILK=1、KMP3=2、KAAC=3(javap 底包 <clinit> 核对过)。MsgConstant 里的
+    // KPTTFORMATTYPE* 只列了 AMR/SILK 两个,别据此把 2/3 当成"内核不存在的假值"——
+    // 枚举是内核自己定义的。只是 mp3/aac 语音对端各客户端能否正常播放没有实机验证过。
     private const val FMT_AMR = 0
     private const val FMT_SILK = 1
     private const val FMT_MP3 = 2

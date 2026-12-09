@@ -43,3 +43,9 @@ PicoOnebot 严格遵循 **OneBot v11** 协议标准，支持正向 WebSocket、�
 
 - **HTTP API 监听**：接收框架调用的 API（如发送消息）；
 - **HTTP POST 上报**：将收到的事件实时通过 HTTP POST 发送给下游 Webhook 接收端。
+
+### 关于 `"***"` 掩码
+
+`/api/pico/config`、`_pico_config` 和文件管理器下发的配置里，连接的 `token` / `secret` 会显示成 `"***"`。原样提交 `"***"` 表示“沿用原值”。
+
+为防止持有 OneBot token 的人把密钥“转移”到自己的地址：**反向 WebSocket 与 HTTP 上报连接修改了 `url` 时，`token` / `secret` 不能再沿用 `"***"`，需要重新填写**，否则保存会被拒绝并提示具体连接。只改名称、开关、重连间隔等其他字段不受影响；正向监听（WS / HTTP 服务端）的 token 只用于校验来访者、不会外发，修改 host/port 时仍可沿用掩码。
