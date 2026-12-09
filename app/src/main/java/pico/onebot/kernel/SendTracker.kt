@@ -14,22 +14,44 @@ object SendTracker {
     private const val FAILURE_CAP = 256
     private const val FAILURE_TTL_NS = 60_000_000_000L
 
+    /** KSENDSTATUS:0 失败、1 发送中、2 成功、3 成功但没有 seq。只有 2 带的 msgSeq 是服务端分配的真值。 */
+    const val SEND_STATUS_OK = 2
+
     private val waiting = ConcurrentHashMap<Long, Promise<MsgRecord>>()
+
+    /**
+     * 同一 msgId 的"服务端确认"记录。`onAddSendMsg` 的首条记录 seq 是占位值,真 seq 要等
+     * sendStatus=2 的那次 `onMsgInfoListUpdate`;两者分开等,首条记录照旧立即返回。
+     * 生命周期与 [waiting] 一致:[expect] 建、[forget] 删。
+     */
+    private val confirmed = ConcurrentHashMap<Long, Promise<MsgRecord>>()
 
     fun expect(msgId: Long): Promise<MsgRecord> {
         val p = Promise<MsgRecord>()
         waiting[msgId] = p
+        confirmed[msgId] = Promise()
         return p
     }
 
     fun forget(msgId: Long) {
         waiting.remove(msgId)
+        confirmed.remove(msgId)
     }
 
     fun onRecordSeen(record: MsgRecord) {
+        if (record.sendStatus == SEND_STATUS_OK && record.msgSeq != 0L) {
+            confirmed[record.msgId]?.resolve(record)
+        }
         val p = waiting.remove(record.msgId) ?: return
         p.resolve(record)
     }
+
+    /**
+     * 最多等 [timeoutMs] 拿服务端确认后的记录;拿不到返回 null(调用方照旧用首条记录,
+     * 之后的确认更新由 MsgPipeline 补写进 MsgIdStore)。不是 [expect] 过的 msgId 直接返回 null。
+     */
+    fun awaitConfirmed(msgId: Long, timeoutMs: Long): MsgRecord? =
+        confirmed[msgId]?.await(timeoutMs)
 
     fun pending(): Int = waiting.size
 
@@ -45,6 +67,11 @@ object SendTracker {
         }
         synchronized(failuresLock) {
             failures.clear()
+        }
+        val confirmIt = confirmed.entries.iterator()
+        while (confirmIt.hasNext()) {
+            val e = confirmIt.next()
+            if (confirmed.remove(e.key, e.value)) pendingList.add(e.value)
         }
         for (p in pendingList) p.resolve(null)
     }
@@ -97,6 +124,7 @@ object SendTracker {
         }
         // 正在等这条 msgId 落库的调用方不该再干等到超时
         waiting.remove(msgId)?.resolve(null)
+        confirmed[msgId]?.resolve(null)
     }
 
     /** 取走这条 msgId 的异步投递失败(取走即清)。 */

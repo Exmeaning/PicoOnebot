@@ -22,6 +22,12 @@ object MsgPipeline {
 
     private const val DEDUP_CAP = 4096
 
+    /**
+     * 更新补投的时效窗口(秒)。去重表只在内存、上限 4096、重启即清,表情回应/语音转文字之类的更新
+     * 落到很早的旧消息上时,旧消息早被挤出去重表 —— 不设窗口就会被当新消息再投一次 message。
+     */
+    private const val REPLAY_WINDOW_SEC = 600L
+
     private val seen = LinkedHashSet<Long>()
     private val recalled = LinkedHashSet<Long>()
 
@@ -33,6 +39,7 @@ object MsgPipeline {
     private val enqueued = AtomicLong()
     private val droppedIn = AtomicLong()
     private val droppedJunk = AtomicLong()
+    private val droppedStaleUpdate = AtomicLong()
 
     private val sendErrors = AtomicLong()
     private val noMsgId = AtomicLong()
@@ -286,6 +293,12 @@ object MsgPipeline {
             }
             if (epoch != pipelineEpoch.get()) return
             val event = Ob.event("notice")
+            // OneBot 11 的 friend_recall.user_id 是**好友**的 QQ 号。以前填被撤回记录的发送者,
+            // 机器人撤回自己发给好友的消息时就成了自己的号。私聊会话对端就是好友;取不到才退回发送者。
+            val friendUin = if (rec.chatType != 2) {
+                val peer = if (rec.peerUin > 0) rec.peerUin else UinUidStore.uin(rec.peerUid)
+                if (peer > 0L) peer else operator
+            } else 0L
             if (rec.chatType == 2) {
                 event.put("notice_type", "group_recall")
                     .put("group_id", rec.peerUid?.toLongOrNull() ?: rec.peerUin)
@@ -294,16 +307,36 @@ object MsgPipeline {
                     .put("message_id", messageId)
             } else {
                 event.put("notice_type", "friend_recall")
-                    .put("user_id", operator)
+                    .put("user_id", friendUin)
+                    .put("operator_id", operator)
                     .put("message_id", messageId)
             }
             EventBus.post(event)
             return
         }
-        // 未被去重闸放行过的更新(例如离线消息先 update 后 add,或初始空记录后续补齐)也要能成为 message
+        // 自己发的消息:sendStatus=成功 的这次更新才带服务端分配的真 seq,纠正登记时的占位值
+        if (rec.recallTime <= 0 && rec.sendStatus == SendTracker.SEND_STATUS_OK && rec.msgSeq != 0L) {
+            MsgIdStore.updateSeq(rec.msgId, rec.msgSeq)
+        }
+        // 未被去重闸放行过的更新(例如离线消息先 update 后 add,或初始空记录后续补齐)也要能成为 message。
+        // 但只补投新近的:旧消息的更新(表情回应等)不是新消息,见 REPLAY_WINDOW_SEC。
         if (rec.recallTime <= 0 && !seenContains(rec.msgId) && (rec.elements?.size ?: 0) > 0) {
+            if (!isFreshForReplay(rec.msgTime, System.currentTimeMillis() / 1000L, REPLAY_WINDOW_SEC)) {
+                droppedStaleUpdate.incrementAndGet()
+                if (PicoLog.debugEnabled) PicoLog.d("skip stale update " + digest(rec))
+                return
+            }
             handleIncoming(rec, epoch, forceSelf = false)
         }
+    }
+
+    /**
+     * 更新记录能否补投为 message。msgTime 缺失(<=0)时无从判断,保持旧行为放行;
+     * 时间在未来(时钟偏差)也放行。
+     */
+    internal fun isFreshForReplay(msgTimeSec: Long, nowSec: Long, windowSec: Long): Boolean {
+        if (msgTimeSec <= 0L) return true
+        return msgTimeSec >= nowSec - windowSec
     }
 
     /**
@@ -359,6 +392,7 @@ object MsgPipeline {
         .put("converted", converted.get())
         .put("dropped", droppedIn.get())
         .put("dropped_junk", droppedJunk.get())
+        .put("dropped_stale_update", droppedStaleUpdate.get())
         .put("send_errors", sendErrors.get())
         .put("no_msgid", noMsgId.get())
         .put("group_recalls", groupRecalls.get())
