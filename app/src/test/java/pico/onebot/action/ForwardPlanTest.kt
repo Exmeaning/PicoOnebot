@@ -34,7 +34,7 @@ class ForwardPlanTest {
     @Test
     fun sameNameNodesHaveNoPrefixAndBlankLineBetween() {
         val r = plan(listOf(Node("Bot", listOf(t("a"))), Node("Bot", listOf(t("b")))), header = "〔合并转发〕")
-        assertEquals("〔合并转发〕\n\na\n\nb", render(r))
+        assertEquals("〔合并转发〕\na\n\nb", render(r))
     }
 
     @Test
@@ -54,7 +54,7 @@ class ForwardPlanTest {
             listOf(Node("Bot", listOf(t("前"), Item.Alone("voice"), t("后"))), Node("Bot", listOf(Item.Inline("pic", 400)))),
             header = "H"
         )
-        assertEquals("H\n\n前 | <voice> | 后\n\n<pic>", render(r))
+        assertEquals("H\n前 | <voice> | 后\n\n<pic>", render(r))
     }
 
     @Test
@@ -112,5 +112,46 @@ class ForwardPlanTest {
             if (s == "\uD800") assertEquals(3, ForwardPlan.utf8Len(s))
             else assertEquals(s.toByteArray(Charsets.UTF_8).size, ForwardPlan.utf8Len(s))
         }
+    }
+
+    @Test
+    fun labelIsNotStrandedWhenNextNodeStartsNewMessage() {
+        val r = plan(listOf(Node("A", listOf(t("q"))), Node("B", listOf(t("x".repeat(700))))), maxBytes = 600)
+        // "B: " 跟着 B 的内容走,不会挂在第一条末尾
+        val msgs = r.map { m -> m.joinToString("") { (it as Piece.Text).text } }
+        assertEquals("A: q", msgs[0])
+        assertTrue(msgs[1].startsWith("B: x"))
+        for (m in msgs) assertTrue(ForwardPlan.utf8Len(m) <= 600)
+        assertEquals(700, msgs.drop(1).joinToString("").count { it == 'x' })
+    }
+
+    @Test
+    fun separateModeOverlongNodeDoesNotSendBareLabel() {
+        val r = plan(listOf(Node("A", listOf(t("1"))), Node("B", listOf(t("y".repeat(1000))))), separate = true, maxBytes = 600)
+        val msgs = r.map { m -> m.joinToString("") { (it as Piece.Text).text } }
+        assertEquals("A: 1", msgs[0])
+        assertTrue(msgs[1].startsWith("B: y"))
+        assertTrue(msgs.none { it == "B: " || it.isBlank() })
+    }
+
+    @Test
+    fun headerIsNotSentAloneBeforeCard() {
+        val r = plan(listOf(Node("Bot", listOf(Item.Alone("card")))), header = "〔合并转发〕")
+        assertEquals("<card>", render(r))
+    }
+
+    @Test
+    fun headerAndLabelCarryOverAloneToNextContent() {
+        val r = plan(
+            listOf(Node("A", listOf(Item.Alone("voice"), t("说明"))), Node("B", listOf(t("好")))),
+            header = "H"
+        )
+        assertEquals("<voice> | H\nA: 说明\nB: 好", render(r))
+    }
+
+    @Test
+    fun blankOnlyNodesPlanToNothing() {
+        val r = plan(listOf(Node("A", listOf(t("  "))), Node("A", listOf(t("\n")))), header = "H")
+        assertEquals(0, r.size)
     }
 }

@@ -53,18 +53,17 @@ object ForwardPlan {
         val limit = maxBytes.coerceAtLeast(MIN_BYTES)
         val b = Builder<T>(limit)
         val showNames = nodes.map { it.name }.filter { it.isNotEmpty() }.distinct().size > 1
-        if (header.isNotEmpty() && !separate) b.text(header)
+        if (header.isNotEmpty() && !separate) b.header(header + "\n")
         var prevName: String? = null
-        for ((i, n) in nodes.withIndex()) {
+        for (n in nodes) {
             if (separate) b.flush()
             val withName = showNames && n.name.isNotEmpty() && (separate || n.name != prevName)
             val sep = when {
-                b.isEmpty() -> ""
-                withName || showNames -> "\n"
+                !b.hasContent -> ""
+                showNames -> "\n"
                 else -> "\n\n"
             }
-            val prefix = if (withName) n.name + ": " else ""
-            if (sep.isNotEmpty() || prefix.isNotEmpty()) b.text(sep + prefix)
+            b.label(sep + (if (withName) n.name + ": " else ""))
             for (item in n.items) {
                 when (item) {
                     is Item.Text -> b.text(item.text)
@@ -156,37 +155,86 @@ object ForwardPlan {
     /** 下限,防止配置写错(比如 0)时每个字一条。 */
     const val MIN_BYTES = 512
 
+    /**
+     * 抬头和"分隔符 + 名字: "是**引导文字**:只在后面真有内容时才和内容一起落进同一条消息。
+     * 否则切分点恰好落在节点边界时,"B: " 会被挤到上一条末尾、或者抬头单独发成一条;
+     * 独占元素(卡片/语音)前的引导文字则顺延到它后面的第一段内容上,没有后续内容就丢掉。
+     */
     private class Builder<T>(val maxBytes: Int) {
         val messages = ArrayList<List<Piece<T>>>()
         private val cur = ArrayList<Piece<T>>()
         private val pendingText = StringBuilder()
         private var bytes = 0
+        private var headerLead = ""
+        private val nodeLead = StringBuilder()
 
-        fun isEmpty() = cur.isEmpty() && pendingText.isEmpty()
+        /** 当前这条里是否已有真正的内容(非空白文字或元素)。 */
+        var hasContent = false
+            private set
 
-        /** 按行装填:当前这条装不下就另起一条;单行本身超长才硬切。 */
+        fun header(s: String) {
+            headerLead = s
+        }
+
+        /** 新节点的引导文字;上一个节点没用掉的(它只有独占元素)作废。 */
+        fun label(s: String) {
+            nodeLead.setLength(0)
+            nodeLead.append(s)
+        }
+
+        private fun leadBytes() = utf8Len(headerLead) + utf8Len(nodeLead)
+
+        private fun takeLead() {
+            val lead = headerLead + nodeLead
+            headerLead = ""
+            nodeLead.setLength(0)
+            if (lead.isEmpty()) return
+            pendingText.append(lead); bytes += utf8Len(lead)
+        }
+
+        /** 按行装填:当前这条装不下就另起一条;单行本身超长才按字符硬切。 */
         fun text(s: String) {
             if (s.isEmpty()) return
             for (line in splitKeepNewline(s)) {
                 val lb = utf8Len(line)
-                if (bytes + lb <= maxBytes) {
-                    pendingText.append(line); bytes += lb
+                if (line.isBlank()) {
+                    // 空行跟着引导文字走;消息开头的空行没有意义
+                    when {
+                        headerLead.isNotEmpty() || nodeLead.isNotEmpty() -> nodeLead.append(line)
+                        hasContent && bytes + lb <= maxBytes -> { pendingText.append(line); bytes += lb }
+                    }
                     continue
                 }
-                if (!isEmpty()) flush()
-                for (chunk in splitText(line, maxBytes)) {
-                    val cb = utf8Len(chunk)
-                    if (bytes + cb > maxBytes && !isEmpty()) flush()
-                    pendingText.append(chunk); bytes += cb
+                if (bytes + leadBytes() + lb > maxBytes && hasContent) flush()
+                takeLead()
+                if (bytes + lb <= maxBytes) {
+                    pendingText.append(line); bytes += lb; hasContent = true
+                    continue
+                }
+                var i = 0
+                while (i < line.length) {
+                    val cp = line.codePointAt(i)
+                    val w = Character.charCount(cp)
+                    val cb = utf8Len(line.substring(i, i + w))
+                    val blank = Character.isWhitespace(cp)
+                    if (bytes + cb > maxBytes && hasContent) {
+                        // 切点上的空白(典型是行尾换行)直接丢掉,别让它单独开一条
+                        if (blank) { i += w; continue }
+                        flush()
+                    }
+                    pendingText.append(line, i, i + w); bytes += cb
+                    if (!blank) hasContent = true
+                    i += w
                 }
             }
         }
 
         fun inline(e: T, cost: Int) {
             val c = cost.coerceAtLeast(0)
-            if (bytes + c > maxBytes && !isEmpty()) flush()
+            if (bytes + leadBytes() + c > maxBytes && hasContent) flush()
+            takeLead()
             commitText()
-            cur.add(Piece.Elem(e)); bytes += c
+            cur.add(Piece.Elem(e)); bytes += c; hasContent = true
         }
 
         fun alone(e: T) {
@@ -200,12 +248,11 @@ object ForwardPlan {
             }
         }
 
+        /** 结束当前这条。没用掉的引导文字留给下一条。 */
         fun flush() {
             commitText()
-            // 只剩换行/空白的片段(比如节点分隔符)不值得单独发一条
-            val meaningful = cur.any { it is Piece.Elem || (it is Piece.Text && it.text.isNotBlank()) }
-            if (meaningful) messages.add(trimEdges(cur.toList()))
-            cur.clear(); bytes = 0
+            if (hasContent) messages.add(trimEdges(cur.toList()))
+            cur.clear(); bytes = 0; hasContent = false
         }
 
         /** 去掉一条消息开头/结尾多余的换行(切分边界上留下的)。 */

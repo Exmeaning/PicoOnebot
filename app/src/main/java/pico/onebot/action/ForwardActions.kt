@@ -56,6 +56,7 @@ object ForwardActions {
     const val MODE_SEPARATE = "separate"
     const val MODE_SILENT = "silent"
     const val MODE_ERROR = "error"
+    private val KNOWN_MODES = setOf(MODE_MERGE, MODE_SEPARATE, MODE_SILENT, MODE_ERROR)
 
     /**
      * 降级时单条消息的文字体积上限(UTF-8 字节)。实测约 8.4KB 文本送达、约 21KB 被拒,
@@ -63,7 +64,10 @@ object ForwardActions {
      */
     const val DEFAULT_MAX_BYTES = 7000
 
-    /** 降级后最多拆成几条(`general.forwardMaxMessages`),超过直接失败,一条都不发。 */
+    /**
+     * 超长内容最多拆成几条(`general.forwardMaxMessages`),超过直接失败,一条都不发。
+     * 不切分时本来就要单独成条的(separate 的每个节点、语音/卡片等)不占这个额度。
+     */
     const val DEFAULT_MAX_MESSAGES = 10
 
     /** 嵌套 node 最多展开几层。 */
@@ -117,7 +121,16 @@ object ForwardActions {
         val dst = target.contact
         val dstChatType = target.chatType
 
-        val mode = MsgCodec.optNonNullString(p, "mode").trim().ifEmpty { Config.str("forward_mode", MODE_MERGE) }
+        // 单次调用传了不认识的 mode 是调用方的错,直接报;配置里写错(大小写、空串、旧值)则照旧按 merge_one,
+        // 不能因为一处手误让所有合并转发都失败
+        val callMode = MsgCodec.optNonNullString(p, "mode").trim().lowercase()
+        val mode = if (callMode.isNotEmpty()) callMode else {
+            val cfg = Config.str("forward_mode", MODE_MERGE).trim().lowercase()
+            if (cfg in KNOWN_MODES) cfg else {
+                PicoLog.w("forward: 配置的 forwardMode=\"$cfg\" 不认识,按 merge_one 处理")
+                MODE_MERGE
+            }
+        }
         when (mode) {
             MODE_SILENT -> {
                 PicoLog.i("forward: silent 模式,丢弃 " + dstChatType + "/" + dst.peerUid)
@@ -170,15 +183,17 @@ object ForwardActions {
         if (nodes.isEmpty()) return Ob.failed(Ob.RC_BAD_PARAM, "没有可发送的节点")
 
         val separate = mode == MODE_SEPARATE
-        val maxMessages = Config.int("forward_max_messages", DEFAULT_MAX_MESSAGES).coerceAtLeast(1)
+        val header = if (separate) "" else Config.str("forward_merge_header", "〔合并转发〕")
+        // 上限只约束"因为太长被切开"多出来的条数:不切时本来就要几条(separate 一节点一条、
+        // 语音/卡片各自一条)是调用方要的,不算刷屏
+        val baseline = ForwardPlan.plan(nodes, header, separate, Int.MAX_VALUE, Int.MAX_VALUE).size
+        if (baseline == 0) return Ob.failed(Ob.RC_BAD_PARAM, "没有可发送的内容(节点都是空白)")
+        val extra = Config.int("forward_max_messages", DEFAULT_MAX_MESSAGES).coerceAtLeast(1) - 1
         val plan = try {
             ForwardPlan.plan(
-                nodes,
-                header = if (separate) "" else Config.str("forward_merge_header", "〔合并转发〕"),
-                separate = separate,
+                nodes, header, separate,
                 maxBytes = Config.int("forward_max_bytes", DEFAULT_MAX_BYTES),
-                // separate 本来就是一节点一条,上限只约束"因为太长又被切开"的那部分
-                maxMessages = if (separate) maxOf(maxMessages, nodes.size) else maxMessages,
+                maxMessages = baseline + extra,
             )
         } catch (t: ForwardPlan.TooManyMessages) {
             return Ob.failed(

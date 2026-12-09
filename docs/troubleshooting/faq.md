@@ -111,7 +111,7 @@ adb shell getprop ro.product.cpu.abilist
 | `error` | 直接返回失败（retcode `1404`），由机器人框架走自己的回退方案（例如渲染成图片） |
 | `silent` | 什么都不发，直接返回成功 |
 
-相关配置：`general.forwardMergeHeader`（拼接时的抬头，默认 `〔合并转发〕`，留空则不加）、`general.forwardMaxBytes`（单条消息文字上限，默认 `7000` 字节）、`general.forwardMaxMessages`（最多拆成几条，默认 `10`，超过则整次调用失败、一条都不发）。
+相关配置：`general.forwardMergeHeader`（拼接时的抬头，默认 `〔合并转发〕`，留空则不加）、`general.forwardMaxBytes`（单条消息文字上限，默认 `7000` 字节）、`general.forwardMaxMessages`（超长内容最多拆成几条，默认 `10`，超过则整次调用失败、一条都不发；`separate` 的每个节点、语音/卡片等本来就单独成条的不占这个额度）。配置里的模式写错时按 `merge_one` 处理；单次调用传了不认识的 `mode` 会返回参数错误。
 
 **能发出真卡片的情况**：转发服务端上**已经存在**的合并转发。
 - 在 `send_msg` 里发送 `{"type": "forward", "data": {"id": "<resId>"}}`（resId 来自收到的 `forward` 段）。该段只能单独成条；
