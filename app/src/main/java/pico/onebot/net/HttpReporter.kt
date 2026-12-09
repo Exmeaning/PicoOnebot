@@ -38,6 +38,13 @@ object HttpReporter {
 
     private class HttpStatusException(val code: Int, message: String) : java.io.IOException(message)
 
+    /**
+     * 请求根本没送到对端(建连 / TLS 握手 / 写请求体失败):只有这类才可以安全重投。
+     * 请求体写完之后的失败(读响应超时、连接被重置、5xx)对端可能已经处理过这条事件,
+     * 重投会让它重复处理(重复回复、重复入库),所以不再重试。
+     */
+    private class NotDeliveredException(cause: java.io.IOException) : java.io.IOException(cause.message, cause)
+
     private const val MIN_TIMEOUT_MS = 1_000
     private const val MAX_TIMEOUT_MS = 60_000
     private const val MIN_QUEUE_SIZE = 16
@@ -142,15 +149,14 @@ object HttpReporter {
                     if (!reply.isNullOrBlank()) dispatchQuickOp(text, reply)
                     return true
                 } catch (e: HttpStatusException) {
-                    if (e.code in 300..499 || attempt >= backoffs.size || !running || !HttpReporter.running || workerGen.get() != gen) {
-                        failed.incrementAndGet()
-                        PicoLog.w("report to $displayUrl failed: HTTP ${e.code}")
-                        return false
-                    }
-                    PicoLog.d("report to $displayUrl retry #${attempt + 1}: HTTP ${e.code}")
+                    // 对端已经收到并给了状态码:5xx 也可能是处理到一半才失败,重投有重复处理的风险,只记失败
+                    failed.incrementAndGet()
+                    PicoLog.w("report to $displayUrl failed: HTTP ${e.code}")
+                    return false
                 } catch (t: Throwable) {
-                    val safeMsg = sanitizeError(t, target.url, displayUrl)
-                    if (t !is java.io.IOException || attempt >= backoffs.size || !running || !HttpReporter.running || workerGen.get() != gen) {
+                    val cause = if (t is NotDeliveredException) (t.cause ?: t) else t
+                    val safeMsg = sanitizeError(cause, target.url, displayUrl)
+                    if (t !is NotDeliveredException || attempt >= backoffs.size || !running || !HttpReporter.running || workerGen.get() != gen) {
                         failed.incrementAndGet()
                         PicoLog.w("report to $displayUrl failed: $safeMsg")
                         return false
@@ -198,8 +204,19 @@ object HttpReporter {
                 if (!running || !HttpReporter.running || workerGen.get() != gen) {
                     throw InterruptedIOException("reporter stopped")
                 }
-                conn.outputStream.use { it.write(body) }
-                val code = conn.responseCode
+                try {
+                    conn.outputStream.use { it.write(body) }
+                } catch (e: java.io.IOException) {
+                    // getOutputStream 才真正建连;到这里失败说明请求没完整送出,可以重投
+                    throw NotDeliveredException(e)
+                }
+                val code = try {
+                    conn.responseCode
+                } catch (e: java.io.IOException) {
+                    // 个别实现把建连推迟到取响应时;这几类异常说明连接都没建起来,请求不可能被处理过
+                    if (isConnectFailure(e)) throw NotDeliveredException(e)
+                    throw e
+                }
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val resp = stream?.use { read(it) } ?: ""
                 if (code !in 200..299) throw HttpStatusException(code, "HTTP $code")
@@ -210,6 +227,10 @@ object HttpReporter {
             }
         }
     }
+
+    private fun isConnectFailure(e: java.io.IOException): Boolean =
+        e is java.net.ConnectException || e is java.net.UnknownHostException ||
+            e is java.net.NoRouteToHostException || e is javax.net.ssl.SSLHandshakeException
 
     private val posted = AtomicLong()
     private val failed = AtomicLong()

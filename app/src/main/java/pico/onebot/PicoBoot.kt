@@ -156,6 +156,8 @@ object PicoBoot {
             PicoLog.w("unsafe network config loaded from file: $warning")
         }
 
+        // 账号(self_id)变化时回收按旧 self_id 建起来的 WS 连接,必须先于任何连接建立挂好
+        pico.onebot.net.Transport.installSelfIdWatch()
         reloadNetwork()
         if (synchronized(this) { onebotServers.isNotEmpty() }) {
             KernelGate.setState(KernelGate.State.TRANSPORT_UP)
