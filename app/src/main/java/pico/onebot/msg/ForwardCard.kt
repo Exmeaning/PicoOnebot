@@ -12,7 +12,6 @@ import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
 import pico.onebot.core.Promise
 import pico.onebot.kernel.KernelGate
-import pico.onebot.kernel.NickStore
 
 /**
  * 用**已存在的** resId 拼一张合并转发卡片(`com.tencent.multimsg` ark)。
@@ -138,9 +137,13 @@ object ForwardCard {
         }
     }
 
+    /**
+     * 预览里的名字只用转发包里**本来就带着**的(群名片 / 昵称)。不能用 sendRemarkName 或 NickStore:
+     * 前者是机器人账号自己给好友起的备注,后者可能是别的群的群名片 —— 卡片发进别的群,
+     * 这些本地信息就跟着漏出去了。
+     */
     private fun displayName(r: MsgRecord): String =
-        listOf(r.sendMemberName, r.sendNickName, r.sendRemarkName).firstOrNull { !it.isNullOrEmpty() }
-            ?: NickStore.of(r.senderUid)
+        listOf(r.sendMemberName, r.sendNickName).firstOrNull { !it.isNullOrEmpty() } ?: ""
 
     /** 预览用的一行摘要,和 QQ 自己的写法一致(图片写成 [图片] 等)。 */
     fun summarize(elements: List<MsgElement>?): String {

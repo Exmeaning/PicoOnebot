@@ -222,7 +222,8 @@ object ForwardActions {
         val rec = loadRecord(entry.chatType, entry.peerUid, entry.msgId)
             ?: throw NodeError("node[$index] 引用的消息已取不到 (message_id=$refId)")
         val shown = name.ifEmpty {
-            listOf(rec.sendMemberName, rec.sendNickName, rec.sendRemarkName)
+            // 不用 sendRemarkName:那是机器人账号给好友起的备注,降级后的文字可能发进别的群
+            listOf(rec.sendMemberName, rec.sendNickName)
                 .firstOrNull { !it.isNullOrEmpty() } ?: ""
         }
         return ForwardPlan.Node(shown, fromRecord(rec, entry))

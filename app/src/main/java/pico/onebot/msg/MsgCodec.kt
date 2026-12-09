@@ -210,7 +210,9 @@ object MsgCodec {
             // MultiForwardMsgElement —— 原样透出去上游只会看到一坨 json,认不出这是转发。
             val resId = multiMsgResId(raw)
             if (resId != null) {
-                if (ctx != null) ForwardStore.put(resId, ctx.chatType, ctx.peerUid, ctx.msgId)
+                // 同一个 resId 现在可以被机器人复用发到别的会话(见 ForwardCard)。卡片副本不覆盖已有的登记:
+                // 副本可能是投递失败的本地记录,覆盖后 get_forward_msg / 再次复用都会去拉那条坏记录
+                if (ctx != null) ForwardStore.put(resId, ctx.chatType, ctx.peerUid, ctx.msgId, keepExisting = true)
                 seg("forward", JSONObject().put("id", resId))
             } else {
                 seg("json", JSONObject().put("data", raw))
