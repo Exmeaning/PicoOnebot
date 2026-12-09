@@ -8,6 +8,7 @@ import pico.onebot.kernel.KernelGate
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * OneBot 的 `message_id` 是 int32,NT 的消息标识是 `msgId`(u64)+ `msgSeq` + 会话。
@@ -43,6 +44,13 @@ object MsgIdStore {
     )
 
     private const val CAP = 10000
+
+    /**
+     * 有脏数据时最迟多久落一次盘。以前只在攒满 50 条或 JVM 关闭钩子里落盘,而容器里重启 QQ 用的是
+     * `am force-stop`(SIGKILL),钩子根本不跑 —— 生产上磁盘 counter 落后实际已发号 24 个。
+     * 时间维度兜底后,强杀最多丢这么几秒内的映射。
+     */
+    private const val FLUSH_DELAY_MS = 5_000L
     private const val LEGACY_FILE_NAME = "msgid.json"
     private const val LEGACY_MIGRATED_NAME = "msgid.json.migrated"
 
@@ -64,11 +72,12 @@ object MsgIdStore {
     private var revision = 0L
     private var saveRunning = false
     private var resaveNeeded = false
+    private var flushScheduled = false
     @Volatile
     private var file: File? = null
     private val saveLock = Any()
     private val lastWrittenRevByPath = HashMap<String, Long>()
-    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+    private val ioExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "pico-msgid-io").apply { isDaemon = true }
     }
 
@@ -121,8 +130,19 @@ object MsgIdStore {
             activeUin = uin
             file = acctFile
             if (parsed != null) {
-                counter = parsed.first
-                for (e in parsed.second) put(e)
+                if (parsed.reserved) {
+                    for (e in parsed.entries) put(e, bumpCounter = false)
+                    // 计数器以文件里记的(已含预留段的)值为准,不让旧条目把它拉回去:
+                    // 回绕后条目号可能比计数器大,按条目推进会重新落进"可能已发出但没落盘"的那一段。
+                    // 与现存条目撞号由 nextId 跳过。
+                    counter = parsed.counter
+                } else {
+                    // 旧版本写的文件没有预留段:照旧按条目推进,再补跳一段,
+                    // 升级后第一次启动也不会复用旧版本强杀前发出、但没来得及落盘的号。
+                    counter = parsed.counter
+                    for (e in parsed.entries) put(e)
+                    counter = MsgIdCounter.advance(counter, MsgIdCounter.RESERVE)
+                }
             }
             revision++
             if (fromLegacy && byMessageId.isNotEmpty()) {
@@ -181,7 +201,10 @@ object MsgIdStore {
         return SaveSnap(target, revision, counter, ArrayList(byMessageId.values))
     }
 
-    private fun readEntriesFromFile(f: File): Pair<Int, List<Entry>>? {
+    /** @param reserved 文件是新格式,counter 已含落盘时的预留段 */
+    private class LoadedFile(val counter: Int, val reserved: Boolean, val entries: List<Entry>)
+
+    private fun readEntriesFromFile(f: File): LoadedFile? {
         if (!f.isFile) return null
         return try {
             val root = JSONObject(f.readText())
@@ -205,7 +228,7 @@ object MsgIdStore {
                     )
                 )
             }
-            savedCounter to list
+            LoadedFile(savedCounter, root.has("reserve"), list)
         } catch (t: Throwable) {
             PicoLog.w("msgid store load failed (${f.name})", t)
             null
@@ -257,6 +280,39 @@ object MsgIdStore {
         return e
     }
 
+    /**
+     * 用服务端确认后的 msgSeq 覆盖已登记的 seq。
+     *
+     * 自己发的消息在 `onAddSendMsg` 时 seq 还是占位值(连续几条发送共用同一个),
+     * 服务端分配的真 seq 要等 sendStatus=成功 的那次更新才带回来。[assign] 只补 0 值,
+     * 不会纠正占位值 —— 结果别人回复机器人的消息时按真 seq 查 [bySeq] 查不到。
+     * 只应在确认过的记录(sendStatus=2)上调用。
+     */
+    @Synchronized
+    fun updateSeq(msgId: Long, msgSeq: Long): Boolean {
+        if (msgId == 0L || msgSeq == 0L) return false
+        val existing = byMsgId[msgId] ?: return false
+        if (existing.msgSeq == msgSeq) return false
+        val updated = Entry(
+            existing.messageId,
+            existing.msgId,
+            msgSeq,
+            existing.chatType,
+            existing.peerUid,
+            existing.senderUin,
+            existing.time
+        )
+        byMessageId[updated.messageId] = updated
+        byMsgId[updated.msgId] = updated
+        if (existing.msgSeq != 0L) {
+            val oldSk = seqKey(existing.chatType, existing.peerUid, existing.msgSeq)
+            if (bySeq[oldSk] === existing) bySeq.remove(oldSk)
+        }
+        bySeq[seqKey(updated.chatType, updated.peerUid, updated.msgSeq)] = updated
+        markDirtyLocked()
+        return true
+    }
+
     @Synchronized
     fun byMessageId(messageId: Int): Entry? = byMessageId[messageId]
 
@@ -270,11 +326,11 @@ object MsgIdStore {
     @Synchronized
     fun size(): Int = byMessageId.size
 
-    private fun put(e: Entry) {
+    private fun put(e: Entry, bumpCounter: Boolean = true) {
         byMessageId[e.messageId] = e
         if (e.msgId != 0L) byMsgId[e.msgId] = e
         if (e.msgSeq != 0L) bySeq[seqKey(e.chatType, e.peerUid, e.msgSeq)] = e
-        if (e.messageId >= counter) counter = if (e.messageId == Int.MAX_VALUE) 1 else e.messageId + 1
+        if (bumpCounter && e.messageId >= counter) counter = MsgIdCounter.next(e.messageId)
         while (byMessageId.size > CAP) {
             val it = byMessageId.entries.iterator()
             if (!it.hasNext()) break
@@ -290,23 +346,43 @@ object MsgIdStore {
 
     private fun nextId(): Int {
         while (byMessageId.containsKey(counter) || counter <= 0) {
-            counter = if (counter >= Int.MAX_VALUE) 1 else counter + 1
+            counter = MsgIdCounter.next(counter)
         }
         val id = counter
-        counter = if (counter >= Int.MAX_VALUE) 1 else counter + 1
+        counter = MsgIdCounter.next(counter)
         return id
     }
 
     private fun markDirtyLocked() {
         revision++
         dirty++
-        if (dirty >= 50 && file != null) {
+        if (file == null) return
+        if (dirty >= 50) {
             resaveNeeded = true
-            if (!saveRunning) {
-                saveRunning = true
-                ioExecutor.execute { drainSaves() }
-            }
+            startDrainLocked()
+        } else if (!flushScheduled) {
+            // 攒不满 50 条也要在几秒内落盘;同一时间只挂一个定时任务,不随消息量放大
+            flushScheduled = true
+            ioExecutor.schedule({ onFlushTimer() }, FLUSH_DELAY_MS, TimeUnit.MILLISECONDS)
         }
+    }
+
+    private fun startDrainLocked() {
+        if (!saveRunning) {
+            saveRunning = true
+            ioExecutor.execute { drainSaves() }
+        }
+    }
+
+    private fun onFlushTimer() {
+        synchronized(this) {
+            flushScheduled = false
+            if (file == null || (dirty <= 0 && !resaveNeeded)) return
+            // 正在写的那一轮 drainSaves 会在循环里看到 dirty>0 再写一次,不用另起
+            if (saveRunning) return
+            saveRunning = true
+        }
+        drainSaves()
     }
 
     private fun drainSaves() {
@@ -356,7 +432,14 @@ object MsgIdStore {
             try {
                 val arr = JSONArray()
                 for (e in snap.entries) arr.put(e.toJson())
-                val payload = JSONObject().put("counter", snap.curCounter).put("entries", arr).toString()
+                // counter 写"当前值 + 预留段":两次落盘之间发出的号(定时落盘下最多几秒的量)
+                // 都落在预留段里,强杀后从文件里的 counter 往后发,一定不会和重启前发出的号重复。
+                // reserve 字段同时标记"这是已含预留段的新格式"。
+                val payload = JSONObject()
+                    .put("counter", MsgIdCounter.advance(snap.curCounter, MsgIdCounter.RESERVE))
+                    .put("reserve", MsgIdCounter.RESERVE)
+                    .put("entries", arr)
+                    .toString()
                 val parent = f.parentFile
                 if (parent != null && !parent.isDirectory) parent.mkdirs()
                 val tempFile = File.createTempFile(f.name + ".", ".tmp", parent)
@@ -382,5 +465,28 @@ object MsgIdStore {
                 tmp?.delete()
             }
         }
+    }
+}
+
+/**
+ * message_id 计数器的纯算术,单独拎出来便于单测。message_id 是 int32 正数,范围 [1, Int.MAX_VALUE],
+ * 到顶回绕到 1(0 和负数不发:上游普遍把 0 当"无效",负数在部分框架里会被当错误码)。
+ */
+internal object MsgIdCounter {
+
+    /**
+     * 落盘时在 counter 上预留的余量。只要两次成功落盘之间发出的号不超过它,强杀后就不会复用。
+     * 定时落盘 5s 一次、攒满 50 条立即落,正常远到不了;int32 空间约 21 亿,每次重启多跳 1000 无所谓。
+     */
+    const val RESERVE = 1000
+
+    fun next(c: Int): Int = if (c <= 0 || c >= Int.MAX_VALUE) 1 else c + 1
+
+    /** c 往后跳 n 个号,越过 Int.MAX_VALUE 回绕到 [1, ...]。 */
+    fun advance(c: Int, n: Int): Int {
+        val base = if (c <= 0) 1L else c.toLong()
+        val span = Int.MAX_VALUE.toLong() // 合法号的个数
+        val v = (base - 1 + n.coerceAtLeast(0)) % span + 1
+        return v.toInt()
     }
 }
