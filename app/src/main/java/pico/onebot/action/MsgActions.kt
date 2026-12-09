@@ -310,6 +310,7 @@ object MsgActions {
 
         val records = r.records ?: ArrayList()
         val nodes = JSONArray()
+        val messages = JSONArray()
         // 内层记录里再出现的转发,登记时继承本次的根消息,父消息则是承载它的那条内层记录
         val root = ForwardStore.Root(chatType, peerUid, msgId)
         for (rec in records) {
@@ -322,6 +323,10 @@ object MsgActions {
             val uin = if (rec.senderUin > 0) rec.senderUin else UinUidStore.uin(rec.senderUid)
             val nick = listOf(rec.sendNickName, rec.sendMemberName, rec.sendRemarkName)
                 .firstOrNull { !it.isNullOrEmpty() } ?: NickStore.of(rec.senderUid)
+            val segments = ForwardStore.withRoot(root) {
+                MsgCodec.toSegments(rec.elements, rec, inForward = true)
+            }
+            val content = MsgCodec.formatted(segments)
             nodes.put(
                 JSONObject().put("type", "node").put(
                     "data",
@@ -329,14 +334,10 @@ object MsgActions {
                         .put("user_id", uin)
                         .put("nickname", nick)
                         .put("time", rec.msgTime)
-                        .put(
-                            "content",
-                            ForwardStore.withRoot(root) {
-                                MsgCodec.formatted(MsgCodec.toSegments(rec.elements, rec, inForward = true))
-                            }
-                        )
+                        .put("content", content)
                 )
             )
+            messages.put(forwardMessageObject(rec, chatType, peerUid, uin, nick, segments, content))
         }
         PicoLog.d(
             "get_forward_msg msgId=" + msgId + " parent=" + parentMsgId + " nodes=" + nodes.length() +
@@ -345,9 +346,46 @@ object MsgActions {
                         "/" + (r.elements?.firstOrNull()?.elementType ?: -1)
                 }.take(160)
         )
-        // OneBot 11 文档用 message,但 go-cqhttp/NapCat/LLOneBot/Lagrange 及 AstrBot 等读的是 messages。
-        // 两个键指向同一个数组,哪边都认得。
-        return Ob.ok(JSONObject().put("message", nodes).put("messages", nodes))
+        // 两个键的形态不同,不能指向同一个数组:
+        // - message:OneBot 11 文档与 Lagrange 的形态,node 段数组(data 里 user_id/nickname/time/content);
+        // - messages:go-cqhttp / NapCat 的形态,**消息对象**数组。下游(如 lunabot)看到 messages 就按
+        //   NapCat 解析,逐条读 message / sender.nickname / user_id / time / message_id;
+        //   v0.23 曾让 messages 也指向 node 段数组,这些下游读转发时全部 KeyError。
+        return Ob.ok(JSONObject().put("message", nodes).put("messages", messages))
+    }
+
+    /**
+     * 合并转发里的一条内层记录 → go-cqhttp / NapCat 风格的消息对象。
+     * 内层记录不是会话里的真实消息,没有可用的 message_id(拿去 get_msg 也查不到),
+     * 所以 message_id / real_id 给 0;`message` 永远是段数组(NapCat 如此,下游按数组遍历),
+     * `content` 沿用 go-cqhttp 的字段名,形态随 message_format。
+     */
+    private fun forwardMessageObject(
+        rec: MsgRecord,
+        rootChatType: Int,
+        rootPeerUid: String,
+        uin: Long,
+        nick: String,
+        segments: JSONArray,
+        content: Any
+    ): JSONObject {
+        val isGroup = rootChatType == 2
+        val sender = JSONObject().put("user_id", uin).put("nickname", nick)
+        if (isGroup) sender.put("card", rec.sendMemberName ?: "")
+        val o = JSONObject()
+            .put("message_id", 0)
+            .put("real_id", 0)
+            .put("message_seq", rec.msgSeq)
+            .put("time", rec.msgTime)
+            .put("user_id", uin)
+            .put("message_type", if (isGroup) "group" else "private")
+            .put("sender", sender)
+            .put("message", segments)
+            .put("raw_message", MsgCodec.toCq(segments))
+            .put("content", content)
+            .put("font", 0)
+        if (isGroup) o.put("group_id", rootPeerUid.toLongOrNull() ?: 0L)
+        return o
     }
 
     private fun getMsg(p: JSONObject): JSONObject {
