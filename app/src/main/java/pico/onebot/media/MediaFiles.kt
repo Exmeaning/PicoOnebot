@@ -155,14 +155,20 @@ object MediaFiles {
 
     // ---------------- OneBot file 参数 → 本地文件 ----------------
 
-    fun resolve(spec: String?, hintName: String = ""): File {
+    /**
+     * @param trustedMediaOnly 地址来自**收到的消息内容**(发送方可伪造)时置 true:每一跳(含 30x 跳转后的
+     *   Location)都必须是腾讯媒体 CDN 主机,解析出的地址也一律不许落在私网/CGNAT/ULA 上。
+     *   只校验首个 URL 不够 —— 白名单主机上哪怕有一个开放跳转,跳转后照样能打到宿主机或别的容器。
+     *   上游主动给的 http 媒体地址保持 false,内网图床部署不受影响。
+     */
+    fun resolve(spec: String?, hintName: String = "", trustedMediaOnly: Boolean = false): File {
         val s = (spec ?: "").trim()
         if (s.isEmpty()) throw ResolveError("file 参数为空")
         resolved.incrementAndGet()
         return when {
             s.startsWith("base64://", ignoreCase = true) -> fromBase64(s.substring(9), hintName)
             s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true) ->
-                fromUrl(s, hintName)
+                fromUrl(s, hintName, trustedMediaOnly)
             s.startsWith("file://", ignoreCase = true) -> localOrDie(parseFileUri(s))
             else -> localOrDie(File(s))
         }
@@ -414,11 +420,14 @@ object MediaFiles {
         }
     }
 
-    private fun fromUrl(url: String, hintName: String): File {
+    private fun fromUrl(url: String, hintName: String, trustedMediaOnly: Boolean = false): File {
         var currentUrl = url
         var hops = 0
         while (true) {
             validateUrlCharacters(currentUrl, "URL")
+            if (trustedMediaOnly && !pico.onebot.msg.CodecRules.isTrustedMediaUrl(currentUrl)) {
+                throw ResolveError("拒绝访问非腾讯媒体 CDN 的直链" + (if (hops > 0) "(跳转后)" else "") + ": " + currentUrl)
+            }
             val parsed = try {
                 URL(currentUrl)
             } catch (_: Throwable) {
@@ -437,6 +446,10 @@ object MediaFiles {
             }
             val cleanHost = (parsed.host?.trim() ?: "").removePrefix("[").removeSuffix("]")
             val addrs = resolveAndValidateRemoteHost(cleanHost)
+            if (trustedMediaOnly && addrs.any { pico.onebot.msg.CodecRules.isPrivateNetworkAddress(it.address) }) {
+                // 腾讯 CDN 不会解析到内网;解析到了说明 DNS 被动过手脚或主机名不对,宁可不取
+                throw ResolveError("媒体直链解析到内网地址,拒绝访问: " + cleanHost)
+            }
 
             val (conn, code) = connectPinned(parsed, scheme, cleanHost, addrs)
             try {

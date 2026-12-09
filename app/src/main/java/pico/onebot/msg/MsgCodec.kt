@@ -135,16 +135,14 @@ object MsgCodec {
             // 直链来自消息内容,发送方可伪造(尤其合并转发内层),只认腾讯媒体 CDN 主机,见 CodecRules.picUrl
             val url = CodecRules.picUrl(it.originImageUrl)
             remember(ctx, e, T_PIC, it.sourcePath, name, it.fileSize, it.md5HexStr, it.fileUuid, url, inForward)
-            // 实时群图常常不带 originImageUrl,上报的 url 就是空的;按 md5 拼老式群图直链兜底。
-            // 猜的地址只给上游看,不登记进媒体表(见 legacyGroupPicUrl)。
-            val shownUrl = url.ifEmpty {
-                if (ctx?.chatType == 2) CodecRules.legacyGroupPicUrl(it.md5HexStr) else ""
-            }
+            // 实时群图常常不带 originImageUrl,url 就留空:上游(NoneBot/Koishi/lunabot)见到空 url 会改调
+            // get_image 走内核下载,这条路是通的。不拿 md5 拼老式 gchat 直链填进来 —— 那个地址对 NT 新图
+            // 未经实机验证,404 或 200 返回"图片已失效"占位图时,上游会静默拿到错图,比空 url 更糟。
             seg(
                 "image",
                 JSONObject()
                     .put("file", name)
-                    .put("url", shownUrl)
+                    .put("url", url)
                     .put("size", it.fileSize)
                     .put("md5", it.md5HexStr ?: "")
                     .put("sub_type", it.picSubType)
@@ -539,32 +537,13 @@ object MsgCodec {
             ?: throw BadSegmentParam("$kind 缺少 file/url/path")
         if (CodecRules.isMediaLocator(spec)) return MediaFiles.resolve(spec, optNonNullString(data, "name"))
 
-        val ref = MediaRefStore.get(spec)
-        if (ref != null) {
-            // 本地已落地的优先
-            if (ref.localPath.isNotEmpty()) {
-                val f = java.io.File(ref.localPath)
-                if (f.isFile && f.length() > 0L) return f
-            }
-            // 合并转发内的图片没有可下载的会话 msgId,若带直链先尝试直链避免白等超时
-            if (ref.url.isNotEmpty()) {
-                try {
-                    return MediaFiles.resolve(ref.url, ref.fileName)
-                } catch (t: Throwable) {
-                    PicoLog.w("media ref url fallback failed for " + ref.fileName, t)
-                }
-            }
-            // 本地尚未下载(常见于刚收到的语音/视频/文件或 rkey 过期图片)时,回退到内核主动下载
-            if (ref.msgId != 0L && ref.elementId != 0L) {
-                return MediaDownloader.fetch(
-                    ref.chatType,
-                    ref.peerUid,
-                    ref.msgId,
-                    ref.elementId,
-                    ref.localPath
-                )
-            }
-        }
+        // 先按段里带着的唯一键查(我们上报的 file_id / element_id / uuid / md5),最后才查 spec 这个名字:
+        // 文件 / 视频的名字是用户起的弱键,重名时查不到;只查名字的话,同一段里明明带着能唯一定位的键,
+        // 还没下载的文件(没 path、文件段也没 url)就会掉到最后报"本地文件不存在"。
+        val lookup = MediaRefStore.lookupFirst(
+            listOf("file_id", "element_id", "uuid", "md5").map { optNonNullString(data, it).trim() } + spec
+        )
+        if (lookup is MediaRefStore.Lookup.Hit) fromRef(lookup.ref)?.let { return it }
         // `file` 是收到时的裸文件名,但表里查不到(重启后、被挤出,或重名有歧义):同一段里上游往往
         // 原样带着我们上报的 path / url,以前只看第一个非空键,直接报"本地文件不存在",有效的路径反而没用上。
         val path = optNonNullString(data, "path").trim()
@@ -581,7 +560,40 @@ object MsgCodec {
         if (url.isNotEmpty() && url != spec && CodecRules.isMediaLocator(url)) {
             return MediaFiles.resolve(url, optNonNullString(data, "name").ifEmpty { spec })
         }
+        if (lookup is MediaRefStore.Lookup.Ambiguous) {
+            throw BadSegmentParam(
+                "$kind 的文件名 " + lookup.key + " 对应 " + lookup.count + " 个不同的媒体(不同会话重名),请带上消息段里的 file_id"
+            )
+        }
         return MediaFiles.resolve(spec, optNonNullString(data, "name"))
+    }
+
+    /** 表里查到的媒体 → 本地文件:已落地的优先,其次直链,最后让内核去下。记录不完整时返回 null,交给调用方继续回退。 */
+    private fun fromRef(ref: MediaRefStore.Ref): java.io.File? {
+        if (ref.localPath.isNotEmpty()) {
+            val f = java.io.File(ref.localPath)
+            if (f.isFile && f.length() > 0L) return f
+        }
+        // 合并转发内的图片没有可下载的会话 msgId,若带直链先尝试直链避免白等超时。
+        // 直链来自消息内容,用严格模式:跳转后的每一跳也得是腾讯媒体 CDN,且不许解析到内网。
+        if (ref.url.isNotEmpty()) {
+            try {
+                return MediaFiles.resolve(ref.url, ref.fileName, trustedMediaOnly = true)
+            } catch (t: Throwable) {
+                PicoLog.w("media ref url fallback failed for " + ref.fileName, t)
+            }
+        }
+        // 本地尚未下载(常见于刚收到的语音/视频/文件或 rkey 过期图片)时,回退到内核主动下载
+        if (ref.msgId != 0L && ref.elementId != 0L) {
+            return MediaDownloader.fetch(
+                ref.chatType,
+                ref.peerUid,
+                ref.msgId,
+                ref.elementId,
+                ref.localPath
+            )
+        }
+        return null
     }
 
     /** 纯文本元素(合并转发拼接节点前缀时要用)。 */

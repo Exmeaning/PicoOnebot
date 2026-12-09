@@ -46,8 +46,8 @@ object MediaRefStore {
     sealed class Lookup {
         class Hit(val ref: Ref) : Lookup()
         object Miss : Lookup()
-        /** 弱键(原始文件名)挂着 [count] 个内容不同的候选,不能替调用方挑一个。 */
-        class Ambiguous(val count: Int) : Lookup()
+        /** 弱键(原始文件名)[key] 挂着 [count] 个内容不同的候选,不能替调用方挑一个。 */
+        class Ambiguous(val key: String, val count: Int) : Lookup()
     }
 
     private class Slot(val weak: Boolean) {
@@ -101,25 +101,49 @@ object MediaRefStore {
     @Synchronized
     fun lookup(key: String?): Lookup {
         if (key.isNullOrEmpty()) return Lookup.Miss
-        val direct = resolveSlot(map[key])
+        val direct = resolveSlot(key, map[key])
         if (direct !is Lookup.Miss) return direct
-        // 上游有时把扩展名去掉或加上,再试一次
+        // 上游有时把扩展名去掉或加上,再试一次。只对唯一键这么做:弱键是用户起的名字,
+        // 查 report.pdf 落到别人起名叫 report 的文件上,等于又串了会话。
         val bare = key.substringBeforeLast('.')
-        if (bare != key) return resolveSlot(map[bare])
+        if (bare != key) {
+            val slot = map[bare]
+            if (slot != null && !slot.weak) return resolveSlot(bare, slot)
+        }
         // 不再做前缀模糊匹配:element_id 很短(如 "3"),startsWith 会命中
         // 任何以它开头的 md5,让 get_image 返回**另一个**媒体而不是明确报错。
         // 宁可返回 null 让调用方看到 "该媒体不在记录里"。
         return Lookup.Miss
     }
 
-    private fun resolveSlot(slot: Slot?): Lookup {
+    /**
+     * 按给定顺序逐个键查,第一个唯一命中的为准;都没命中时,若途中有键报过歧义就返回那个歧义
+     * (带着真正有歧义的键,报错文案才对得上),否则 Miss。
+     *
+     * 调用方应把唯一键(file_id / element_id / md5 …)排在用户起的文件名前面:弱键槽位会被挤出,
+     * 同名旧候选淘汰后只剩一个时文件名也会"唯一命中",排在前面就会盖过指向另一条消息的 file_id。
+     */
+    @Synchronized
+    fun lookupFirst(keys: List<String?>): Lookup {
+        var ambiguous: Lookup.Ambiguous? = null
+        for (k in keys) {
+            when (val r = lookup(k)) {
+                is Lookup.Hit -> return r
+                is Lookup.Ambiguous -> if (ambiguous == null) ambiguous = r
+                Lookup.Miss -> Unit
+            }
+        }
+        return ambiguous ?: Lookup.Miss
+    }
+
+    private fun resolveSlot(key: String, slot: Slot?): Lookup {
         if (slot == null || slot.refs.isEmpty()) return Lookup.Miss
         val latest = slot.refs[slot.refs.size - 1]
         if (!slot.weak || slot.refs.size == 1) return Lookup.Hit(latest)
         // md5 全都已知且一致 = 同一份内容在不同地方出现,给哪个都对
         val md5s = slot.refs.map { it.md5.lowercase() }.toSet()
         if (md5s.size == 1 && md5s.first().isNotEmpty()) return Lookup.Hit(latest)
-        return Lookup.Ambiguous(slot.refs.size)
+        return Lookup.Ambiguous(key, slot.refs.size)
     }
 
     @Synchronized

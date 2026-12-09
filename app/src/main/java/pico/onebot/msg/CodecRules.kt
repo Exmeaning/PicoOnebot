@@ -15,17 +15,16 @@ internal object CodecRules {
      * 为什么要白名单:`PicElement.originImageUrl`(尤其是合并转发内层记录里的)是发送方能伪造的,
      * 而 `get_image` 的直链分支和原样回发都会拿它去下载;[pico.onebot.media.MediaFiles] 的地址黑名单
      * 为了兼容内网部署有意放行了 RFC1918/ULA/100.64,不拦的话一张假图就能让我们去请求宿主机或别的容器。
-     * 实际见过的形态只有 `gchat.qpic.cn` / `c2cpicdw.qpic.cn` / `multimedia.nt.qq.com.cn` 这几类,
-     * 后缀放宽到腾讯的几个媒体 CDN 根域,换节点也不至于误伤。
+     *
+     * 只收实际见过的媒体主机:`gchat.qpic.cn` / `c2cpicdw.qpic.cn` 这类(qpic.cn 是纯图片 CDN 根域),
+     * 以及 NT 新图的 `multimedia.nt.qq.com.cn`。**不放开整个 qq.com**:那下面业务子域太多,
+     * 有一个开放跳转就能绕过(跳转链本身另由 MediaFiles 的严格模式逐跳复核)。
      *
      * 只约束"从收到的消息里来的 url";上游在发送请求里主动给的 http 媒体地址不经过这里。
      */
     private val TRUSTED_MEDIA_HOST_SUFFIXES = listOf(
         "qpic.cn",
-        "qq.com",
-        "qq.com.cn",
-        "gtimg.cn",
-        "qlogo.cn"
+        "multimedia.nt.qq.com.cn"
     )
 
     /** 老式群图直链所在的主机;`originImageUrl` 只给路径时也拼在它上面。 */
@@ -78,17 +77,6 @@ internal object CodecRules {
         return if (isTrustedMediaUrl(url)) url else ""
     }
 
-    /**
-     * 拿不到 `originImageUrl` 的群图,用 md5 拼 go-cqhttp / NapCat 一直在用的老式群图直链。
-     * 这是**猜**出来的地址,不保证每张都能下(未实机验证),所以只放进上报的 `url` 字段,
-     * 不登记进媒体表 —— `get_image` 和原样回发仍旧走内核下载,不会多一次白跑的请求。
-     */
-    fun legacyGroupPicUrl(md5Hex: String?): String {
-        val m = md5Hex?.trim() ?: return ""
-        if (m.length != 32 || !m.all { (it in '0'..'9') || (it in 'a'..'f') || (it in 'A'..'F') }) return ""
-        return "$GROUP_PIC_HOST/gchatpic_new/0/0-0-" + m.uppercase(Locale.ROOT) + "/0"
-    }
-
     /** 接收侧:内核 at 元素的 content 自带 "@",上报的 `name` 去掉它,和 NapCat 等实现保持一致。 */
     fun atName(content: String?): String = (content ?: "").removePrefix("@")
 
@@ -97,6 +85,35 @@ internal object CodecRules {
         name.isEmpty() -> "@$qq"
         name.startsWith("@") -> name
         else -> "@$name"
+    }
+
+    /**
+     * 地址字节(4 或 16 字节)是不是私网 / CGNAT / ULA 一类"不该出现在腾讯 CDN 解析结果里"的地址。
+     * 回环、链路本地、云元数据等 MediaFiles 本来就拦,这里只补它为兼容内网部署而放行的那部分,
+     * 给"来自消息内容的直链"用。IPv6 内嵌 IPv4(映射 / 兼容 / NAT64)按内嵌的 IPv4 判断。
+     */
+    fun isPrivateNetworkAddress(b: ByteArray): Boolean {
+        fun v4(a: Int, c: Int): Boolean =
+            a == 10 || // 10.0.0.0/8
+                (a == 172 && (c and 0xF0) == 16) || // 172.16.0.0/12
+                (a == 192 && c == 168) || // 192.168.0.0/16
+                (a == 100 && (c and 0xC0) == 64) || // 100.64.0.0/10 CGNAT(Tailscale 也在这里)
+                (a == 198 && (c and 0xFE) == 18) // 198.18.0.0/15 基准测试网段,常被代理/容器网络借用
+        fun u(i: Int) = b[i].toInt() and 0xFF
+        if (b.size == 4) return v4(u(0), u(1))
+        if (b.size != 16) return false
+        if ((u(0) and 0xFE) == 0xFC) return true // fc00::/7 ULA
+        val first10Zero = (0 until 10).all { b[it].toInt() == 0 }
+        if (first10Zero && ((u(10) == 0xFF && u(11) == 0xFF) || (u(10) == 0 && u(11) == 0))) {
+            return v4(u(12), u(13)) // ::ffff:a.b.c.d / ::a.b.c.d
+        }
+        if ((0 until 8).all { b[it].toInt() == 0 } && u(8) == 0xFF && u(9) == 0xFF && u(10) == 0 && u(11) == 0) {
+            return v4(u(12), u(13)) // ::ffff:0:a.b.c.d
+        }
+        if (u(0) == 0x00 && u(1) == 0x64 && u(2) == 0xFF && u(3) == 0x9B && (4 until 12).all { b[it].toInt() == 0 }) {
+            return v4(u(12), u(13)) // 64:ff9b::/96 NAT64
+        }
+        return false
     }
 
     /** 媒体段的取值是不是可以直接交给 [pico.onebot.media.MediaFiles.resolve] 的定位符(而非收到时的裸文件名)。 */
