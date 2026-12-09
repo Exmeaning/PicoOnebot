@@ -421,9 +421,21 @@ object MediaFiles {
     }
 
     private fun fromUrl(url: String, hintName: String, trustedMediaOnly: Boolean = false): File {
+        // 整次下载(含各跳重定向)共用一个总截止时间,见 DownloadDeadline 的说明
+        val deadline = DownloadDeadline(Config.mediaDownloadTimeoutMs)
+        deadline.start()
+        try {
+            return fromUrlWithin(url, hintName, deadline, trustedMediaOnly)
+        } finally {
+            deadline.cancel()
+        }
+    }
+
+    private fun fromUrlWithin(url: String, hintName: String, deadline: DownloadDeadline, trustedMediaOnly: Boolean): File {
         var currentUrl = url
         var hops = 0
         while (true) {
+            deadline.check()
             validateUrlCharacters(currentUrl, "URL")
             if (trustedMediaOnly && !pico.onebot.msg.CodecRules.isTrustedMediaUrl(currentUrl)) {
                 throw ResolveError("拒绝访问非腾讯媒体 CDN 的直链" + (if (hops > 0) "(跳转后)" else "") + ": " + currentUrl)
@@ -451,7 +463,7 @@ object MediaFiles {
                 throw ResolveError("媒体直链解析到内网地址,拒绝访问: " + cleanHost)
             }
 
-            val (conn, code) = connectPinned(parsed, scheme, cleanHost, addrs)
+            val (conn, code) = connectPinned(parsed, scheme, cleanHost, addrs, deadline)
             try {
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     val loc = conn.getHeaderField("Location")
@@ -476,7 +488,15 @@ object MediaFiles {
                 val tmp = File.createTempFile("dl-", ".part", dir)
                 pinOutboxFile(tmp)
                 try {
-                    val n = conn.inputStream.use { ins -> FileOutputStream(tmp).use { copyLimited(ins, it) } }
+                    val n = try {
+                        conn.inputStream.use { ins -> FileOutputStream(tmp).use { copyLimited(ins, it, deadline) } }
+                    } catch (e: Throwable) {
+                        // 看门狗 disconnect 打断阻塞读时这里拿到的通常是 SocketException 之类,Android 的
+                        // OkHttp 实现偶尔也会抛非 IOException;已超时就换成可识别的超时错误。
+                        // ResolveError(如超过大小上限)本身已可识别,原样抛出。临时文件由下面的 finally 删除
+                        if (e !is ResolveError && deadline.isExpired()) throw deadline.timeoutError()
+                        throw e
+                    }
                     if (n <= 0L) {
                         throw ResolveError("下载到 0 字节: " + currentUrl)
                     }
@@ -521,7 +541,8 @@ object MediaFiles {
         parsed: URL,
         scheme: String,
         cleanHost: String,
-        addrs: Array<InetAddress>
+        addrs: Array<InetAddress>,
+        deadline: DownloadDeadline
     ): Pair<HttpURLConnection, Int> {
         val formattedOriginalHost = if (cleanHost.contains(':')) "[$cleanHost]" else cleanHost
         val effectivePort = if (parsed.port != -1) parsed.port else parsed.defaultPort
@@ -533,14 +554,16 @@ object MediaFiles {
 
         var lastError: IOException? = null
         for (idx in addrs.indices) {
+            deadline.check()
             val addr = addrs[idx]
             val rawIp = addr.hostAddress?.substringBefore('%')
                 ?: throw ResolveError("无法格式化目标 IP 地址: " + cleanHost)
             val ipHost = if (rawIp.contains(':')) "[$rawIp]" else rawIp
             val pinnedUrl = URL(scheme, ipHost, parsed.port, parsed.file)
             val conn = (pinnedUrl.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                // 单次超时也不超过总截止时间的剩余量,少依赖看门狗
+                connectTimeout = deadline.clampTimeout(CONNECT_TIMEOUT_MS)
+                readTimeout = deadline.clampTimeout(READ_TIMEOUT_MS)
                 instanceFollowRedirects = false
                 setRequestProperty("Host", hostHeader)
                 // 不少图床对默认 UA 直接 403
@@ -553,27 +576,35 @@ object MediaFiles {
                     originalHost = cleanHost,
                     pinnedAddr = addr,
                     defaultPort = effectivePort,
-                    connectTimeoutMs = CONNECT_TIMEOUT_MS
+                    connectTimeoutMs = deadline.clampTimeout(CONNECT_TIMEOUT_MS)
                 )
                 val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
                 conn.hostnameVerifier = HostnameVerifier { _, session ->
                     defaultVerifier.verify(cleanHost, session)
                 }
             }
+            // 慢速源也可能卡在响应头上(每次只吐一个字节,readTimeout 永远不触发),
+            // 所以从等响应头开始就交给看门狗;连接返回后继续由它守着读 body
+            deadline.attach { conn.disconnect() }
             try {
                 val code = conn.responseCode
                 return conn to code
             } catch (e: IOException) {
                 conn.disconnect()
                 lastError = e
+                if (deadline.isExpired()) throw deadline.timeoutError()
                 if (idx + 1 >= addrs.size) {
                     throw ResolveError("连接失败 ($cleanHost): " + (e.message ?: e.javaClass.simpleName))
                 }
             } catch (t: Throwable) {
                 conn.disconnect()
+                // 看门狗断开时,Android 的 OkHttp 实现在某些状态下抛的不是 IOException
+                // (如 IllegalStateException);已超时就统一成"下载超时",错误文案才可识别
+                if (deadline.isExpired()) throw deadline.timeoutError()
                 throw t
             }
         }
+        deadline.check()
         throw ResolveError("连接失败 ($cleanHost): " + (lastError?.message ?: "无可用地址"))
     }
 
@@ -889,10 +920,12 @@ object MediaFiles {
         return false
     }
 
-    private fun copyLimited(ins: InputStream, out: FileOutputStream): Long {
+    private fun copyLimited(ins: InputStream, out: FileOutputStream, deadline: DownloadDeadline): Long {
         val buf = ByteArray(64 * 1024)
         var total = 0L
         while (true) {
+            // 单次 read 有 readTimeout 兜底,但慢速源可以每次都在超时前吐一点;按总截止时间封顶
+            deadline.check()
             val n = ins.read(buf)
             if (n < 0) break
             total += n
