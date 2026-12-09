@@ -89,7 +89,8 @@ object MsgCodec {
                     if (uin <= 0) {
                         seg("text", JSONObject().put("text", t.content ?: "@"))
                     } else {
-                        seg("at", JSONObject().put("qq", uin.toString()).put("name", t.content ?: ""))
+                        // content 自带 "@";name 里再带着它,上游原样回发时发送侧又补一个就成了 "@@昵称"
+                        seg("at", JSONObject().put("qq", uin.toString()).put("name", CodecRules.atName(t.content)))
                     }
                 }
                 else -> seg("text", JSONObject().put("text", t.content ?: ""))
@@ -131,8 +132,12 @@ object MsgCodec {
             // 用 md5 补一个稳定的名字。
             val name = it.fileName?.takeIf { n -> n.isNotEmpty() }
                 ?: (it.md5HexStr?.let { m -> m + picExt(it.picType) } ?: "")
-            val url = picUrl(it.originImageUrl)
+            // 直链来自消息内容,发送方可伪造(尤其合并转发内层),只认腾讯媒体 CDN 主机,见 CodecRules.picUrl
+            val url = CodecRules.picUrl(it.originImageUrl)
             remember(ctx, e, T_PIC, it.sourcePath, name, it.fileSize, it.md5HexStr, it.fileUuid, url, inForward)
+            // 实时群图常常不带 originImageUrl,url 就留空:上游(NoneBot/Koishi/lunabot)见到空 url 会改调
+            // get_image 走内核下载,这条路是通的。不拿 md5 拼老式 gchat 直链填进来 —— 那个地址对 NT 新图
+            // 未经实机验证,404 或 200 返回"图片已失效"占位图时,上游会静默拿到错图,比空 url 更糟。
             seg(
                 "image",
                 JSONObject()
@@ -163,7 +168,10 @@ object MsgCodec {
 
         T_VIDEO -> e.videoElement?.let {
             val name = it.fileName ?: (it.videoMd5 ?: "")
-            remember(ctx, e, T_VIDEO, it.filePath, name, it.fileSize, it.videoMd5, it.fileUuid, inForward = inForward)
+            remember(
+                ctx, e, T_VIDEO, it.filePath, name, it.fileSize, it.videoMd5, it.fileUuid,
+                inForward = inForward, nameIsUserChosen = true
+            )
             seg(
                 "video",
                 JSONObject()
@@ -178,11 +186,16 @@ object MsgCodec {
 
         T_FILE -> e.fileElement?.let {
             val name = it.fileName ?: ""
-            remember(ctx, e, T_FILE, it.filePath, name, it.fileSize, it.fileMd5, it.fileUuid, inForward = inForward)
+            remember(
+                ctx, e, T_FILE, it.filePath, name, it.fileSize, it.fileMd5, it.fileUuid,
+                inForward = inForward, nameIsUserChosen = true
+            )
             seg(
                 "file",
                 JSONObject()
                     .put("file", name)
+                    // 原名是用户起的,不同会话重名很常见;给一个唯一键,get_file 按它查不会串到别的会话
+                    .put("file_id", it.fileUuid?.takeIf { u -> u.isNotEmpty() } ?: e.elementId.toString())
                     .put("name", name)
                     .put("size", it.fileSize)
                     .put("uuid", it.fileUuid ?: "")
@@ -307,14 +320,22 @@ object MsgCodec {
         md5: String?,
         uuid: String?,
         url: String = "",
-        inForward: Boolean = false
+        inForward: Boolean = false,
+        nameIsUserChosen: Boolean = false
     ) {
         if (ctx == null || e.elementId == 0L) return
         val ref = MediaRefStore.Ref(
             ctx.chatType, ctx.peerUid ?: "", ctx.msgId, e.elementId,
-            elementType, localPath ?: "", fileName, fileSize, url, inForward
+            elementType, localPath ?: "", fileName, fileSize, url, inForward, md5 ?: ""
         )
-        MediaRefStore.put(ref, fileName, md5, uuid, e.elementId.toString())
+        // 用户起的原名(report.pdf)不能当全局唯一键:不同会话重名时后写的会盖掉前写的,
+        // get_file / 原样回发就静默拿到别的会话的文件。登记成弱键,重名有歧义时不命中。
+        val strong = listOf(md5, uuid, e.elementId.toString())
+        if (nameIsUserChosen) {
+            MediaRefStore.put(ref, strong, listOf(fileName))
+        } else {
+            MediaRefStore.put(ref, listOf<String?>(fileName) + strong, emptyList())
+        }
     }
 
     /** @return multimsg ark 卡片里的 resid;不是合并转发卡片则返回 null。 */
@@ -336,16 +357,6 @@ object MsgCodec {
         2000 -> ".gif"
         2001 -> ".apng"
         else -> ".jpg"
-    }
-
-    private fun picUrl(raw: String?): String {
-        val s = raw?.trim() ?: return ""
-        if (s.isEmpty()) return ""
-        return when {
-            s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true) -> s
-            s.startsWith("/") && !s.startsWith("//") -> "https://gchat.qpic.cn$s"
-            else -> ""
-        }
     }
 
     /**
@@ -524,40 +535,65 @@ object MsgCodec {
             .map { optNonNullString(data, it).trim() }
             .firstOrNull { it.isNotEmpty() }
             ?: throw BadSegmentParam("$kind 缺少 file/url/path")
-        val looksLikeLocator = spec.startsWith("base64://", ignoreCase = true) ||
-            spec.startsWith("http://", ignoreCase = true) ||
-            spec.startsWith("https://", ignoreCase = true) ||
-            spec.startsWith("file://", ignoreCase = true) ||
-            spec.startsWith("/")
-        if (!looksLikeLocator) {
-            val ref = MediaRefStore.get(spec)
-            if (ref != null) {
-                // 本地已落地的优先
-                if (ref.localPath.isNotEmpty()) {
-                    val f = java.io.File(ref.localPath)
-                    if (f.isFile && f.length() > 0L) return f
-                }
-                // 合并转发内的图片没有可下载的会话 msgId,若带直链先尝试直链避免白等超时
-                if (ref.url.isNotEmpty()) {
-                    try {
-                        return MediaFiles.resolve(ref.url, ref.fileName)
-                    } catch (t: Throwable) {
-                        PicoLog.w("media ref url fallback failed for " + ref.fileName, t)
-                    }
-                }
-                // 本地尚未下载(常见于刚收到的语音/视频/文件或 rkey 过期图片)时,回退到内核主动下载
-                if (ref.msgId != 0L && ref.elementId != 0L) {
-                    return MediaDownloader.fetch(
-                        ref.chatType,
-                        ref.peerUid,
-                        ref.msgId,
-                        ref.elementId,
-                        ref.localPath
-                    )
-                }
+        if (CodecRules.isMediaLocator(spec)) return MediaFiles.resolve(spec, optNonNullString(data, "name"))
+
+        // 先按段里带着的唯一键查(我们上报的 file_id / element_id / uuid / md5),最后才查 spec 这个名字:
+        // 文件 / 视频的名字是用户起的弱键,重名时查不到;只查名字的话,同一段里明明带着能唯一定位的键,
+        // 还没下载的文件(没 path、文件段也没 url)就会掉到最后报"本地文件不存在"。
+        val lookup = MediaRefStore.lookupFirst(
+            listOf("file_id", "element_id", "uuid", "md5").map { optNonNullString(data, it).trim() } + spec
+        )
+        if (lookup is MediaRefStore.Lookup.Hit) fromRef(lookup.ref)?.let { return it }
+        // `file` 是收到时的裸文件名,但表里查不到(重启后、被挤出,或重名有歧义):同一段里上游往往
+        // 原样带着我们上报的 path / url,以前只看第一个非空键,直接报"本地文件不存在",有效的路径反而没用上。
+        val path = optNonNullString(data, "path").trim()
+        if (path.isNotEmpty() && path != spec) {
+            val local = try {
+                MediaFiles.resolve(path, optNonNullString(data, "name"))
+            } catch (t: Throwable) {
+                PicoLog.d("media segment path fallback failed: " + t.message)
+                null
             }
+            if (local != null) return local
+        }
+        val url = optNonNullString(data, "url").trim()
+        if (url.isNotEmpty() && url != spec && CodecRules.isMediaLocator(url)) {
+            return MediaFiles.resolve(url, optNonNullString(data, "name").ifEmpty { spec })
+        }
+        if (lookup is MediaRefStore.Lookup.Ambiguous) {
+            throw BadSegmentParam(
+                "$kind 的文件名 " + lookup.key + " 对应 " + lookup.count + " 个不同的媒体(不同会话重名),请带上消息段里的 file_id"
+            )
         }
         return MediaFiles.resolve(spec, optNonNullString(data, "name"))
+    }
+
+    /** 表里查到的媒体 → 本地文件:已落地的优先,其次直链,最后让内核去下。记录不完整时返回 null,交给调用方继续回退。 */
+    private fun fromRef(ref: MediaRefStore.Ref): java.io.File? {
+        if (ref.localPath.isNotEmpty()) {
+            val f = java.io.File(ref.localPath)
+            if (f.isFile && f.length() > 0L) return f
+        }
+        // 合并转发内的图片没有可下载的会话 msgId,若带直链先尝试直链避免白等超时。
+        // 直链来自消息内容,用严格模式:跳转后的每一跳也得是腾讯媒体 CDN,且不许解析到内网。
+        if (ref.url.isNotEmpty()) {
+            try {
+                return MediaFiles.resolve(ref.url, ref.fileName, trustedMediaOnly = true)
+            } catch (t: Throwable) {
+                PicoLog.w("media ref url fallback failed for " + ref.fileName, t)
+            }
+        }
+        // 本地尚未下载(常见于刚收到的语音/视频/文件或 rkey 过期图片)时,回退到内核主动下载
+        if (ref.msgId != 0L && ref.elementId != 0L) {
+            return MediaDownloader.fetch(
+                ref.chatType,
+                ref.peerUid,
+                ref.msgId,
+                ref.elementId,
+                ref.localPath
+            )
+        }
+        return null
     }
 
     /** 纯文本元素(合并转发拼接节点前缀时要用)。 */
@@ -591,8 +627,7 @@ object MsgCodec {
             t.atType = AT_ONE
             t.atUid = uin
             t.atNtUid = uid
-            val name = optNonNullString(data, "name")
-            t.content = if (name.isEmpty()) "@$qq" else "@$name"
+            t.content = CodecRules.atContent(qq, optNonNullString(data, "name"))
         }
         e.textElement = t
         return e
@@ -630,7 +665,8 @@ object MsgCodec {
      * 带着空昵称出去。注意 peerName 是"会话对端"的名字,自发消息里它是**收件人**,
      * 拿它当发件人昵称是错的,所以自发时不回退。
      */
-    private fun nickname(rec: MsgRecord): String {
+    private fun nickname(rec: MsgRecord, member: pico.onebot.kernel.GroupMemberCache.Member?): String {
+        if (rec.chatType == 2) return groupNickname(rec, member)
         val selfUid = KernelGate.selfUid()
         val isSelfRec = !rec.senderUid.isNullOrEmpty() && rec.senderUid == selfUid
         val candidates = listOf(
@@ -647,6 +683,27 @@ object MsgCodec {
         }
         // 私聊记录三个名字字段全是空(peerName 也是)—— 只能回查好友表。
         return NickStore.of(rec.senderUid)
+    }
+
+    /**
+     * 群消息的 `sender.nickname` 要的是 QQ 昵称,群名片另有 `sender.card`。
+     *
+     * 实时推来的群记录 `sendNickName` 是空的,只有 `sendMemberName`(群名片);而 `get_msg` 从数据库
+     * 取回的同一条记录 `sendNickName` 是有值的。以前按顺序退到 sendMemberName,结果实时事件的
+     * nickname 全成了群名片,和 `get_msg` 对不上;还顺手把群名片当昵称喂进了 [NickStore]。
+     * 现在名片放到最后:先用成员缓存里的昵称(见 [pico.onebot.kernel.GroupMemberStore],首条消息可能
+     * 还没查到),再查 NickStore,实在没有才拿名片顶上,至少不是空的。
+     */
+    private fun groupNickname(rec: MsgRecord, member: pico.onebot.kernel.GroupMemberCache.Member?): String {
+        val nick = rec.sendNickName
+        if (!nick.isNullOrEmpty()) {
+            // 只有记录里真实的昵称才配喂进去;群名片只对某个群成立,不能当昵称存
+            NickStore.feedIfAbsent(rec.senderUid, nick)
+            return nick
+        }
+        member?.nick?.takeIf { it.isNotEmpty() }?.let { return it }
+        NickStore.of(rec.senderUid).takeIf { it.isNotEmpty() }?.let { return it }
+        return listOf(rec.sendRemarkName, rec.sendMemberName).firstOrNull { !it.isNullOrEmpty() } ?: ""
     }
 
     fun toMessageBody(rec: MsgRecord): JSONObject? {
@@ -696,20 +753,26 @@ object MsgCodec {
             body.put("message_type", "group")
                 .put("sub_type", "normal")
                 .put("group_id", rec.peerUid?.toLongOrNull() ?: peerUin)
+                // OneBot 11 群消息必带 anonymous,非匿名为 null;缺字段时部分框架的模型校验会报错
+                .put("anonymous", JSONObject.NULL)
         } else {
             body.put("message_type", "private")
                 .put("sub_type", "friend")
         }
 
+        // 记录里没有发送者的群内角色和昵称,只能查缓存。**这里不等内核**:没命中就先按 member 发,
+        // 后台补到之后同一个人的下一条消息就是对的(见 GroupMemberStore)。
+        val member = if (rec.chatType == 2) {
+            val groupCode = rec.peerUid?.toLongOrNull() ?: peerUin
+            pico.onebot.kernel.GroupMemberStore.resolve(groupCode, rec.senderUid, senderUin)
+        } else {
+            null
+        }
         val sender = JSONObject()
             .put("user_id", senderUin)
-            .put("nickname", nickname(rec))
+            .put("nickname", nickname(rec, member))
             .put("card", rec.sendMemberName ?: "")
         if (rec.chatType == 2) {
-            // 记录里没有发送者的群内角色,只能查缓存。**这里不等内核**:没命中就先按 member 发,
-            // 后台补到之后同一个人的下一条消息就是对的(见 GroupMemberStore)。
-            val groupCode = rec.peerUid?.toLongOrNull() ?: peerUin
-            val member = pico.onebot.kernel.GroupMemberStore.resolve(groupCode, rec.senderUid, senderUin)
             sender.put("role", member?.role ?: pico.onebot.kernel.GroupMemberStore.ROLE_MEMBER)
                 .put("title", member?.title ?: "")
         } else {

@@ -165,4 +165,14 @@ class GroupMemberCacheTest {
         // 切号之后旧会话的"刚问过"不该拦住新会话的查询
         assertTrue(c.get(10L, "u2", nowNs = 1L).scheduled)
     }
+
+    @Test
+    fun nickIsStoredAlongsideRole() {
+        val c = cache()
+        c.put(10L, "u1", "admin", "", nowNs = 0L, nick = "真实昵称")
+        assertEquals("真实昵称", c.get(10L, "u1", nowNs = 1L).member?.nick)
+        // 旧调用方不传 nick 时为空串,群昵称会继续往后回退
+        c.put(10L, "u2", "member", "", nowNs = 0L)
+        assertEquals("", c.get(10L, "u2", nowNs = 1L).member?.nick)
+    }
 }
