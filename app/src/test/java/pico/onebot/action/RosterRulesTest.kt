@@ -56,8 +56,8 @@ class RosterRulesTest {
         assertFalse(RosterRules.isFullGroupListPush("MODIFIED", true))
         assertFalse(RosterRules.isFullGroupListPush("REMOVE", true))
         assertFalse(RosterRules.isFullGroupListPush("", true))
-        // NOTHINGCHANGE 只在本地已有快照时才说明快照完整
-        assertTrue(RosterRules.isFullGroupListPush("NOTHINGCHANGE", true))
+        // NOTHINGCHANGE 说明不了我们的快照完整(快照可能只来自增量推送)
+        assertFalse(RosterRules.isFullGroupListPush("NOTHINGCHANGE", true))
         assertFalse(RosterRules.isFullGroupListPush("NOTHINGCHANGE", false))
     }
 

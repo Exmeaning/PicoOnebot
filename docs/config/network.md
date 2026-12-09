@@ -32,6 +32,12 @@ PicoOnebot 严格遵循 **OneBot v11** 协议标准，支持正向 WebSocket、�
 - **Access Token (访问令牌)**：可选。若框架配置了身份验证密钥，此处填写相同字符串；
 - **重连间隔 (Reconnect Interval)**：断开连接后的重试等待毫秒数（默认通常为 `3000` 毫秒）。
 
+::: tip 登录后才发起连接
+反向 WebSocket 要等 QQ 登录完成、拿到机器人 QQ 号后才握手，这样 `X-Self-ID` 和 `lifecycle` 事件里的 `self_id` 一开始就是真实 QQ 号（以前登录前就连上，框架会建出一个 `self_id` 为 `0` 的机器人且登录后也不纠正）。所以**扫码登录前框架侧看不到连接是正常的**；登录前要调 `_pico_get_qr` 等动作，请用 WebUI 或正向 WebSocket。
+
+已建立的连接如果对应的 QQ 号变了（登录完成、切换账号、会话被顶替），PicoOnebot 会主动断开并用新号重连。
+:::
+
 ### 2. 正向 WebSocket 配置
 
 若机器人框架仅支持作为客户端主动连接协议端：
@@ -39,10 +45,20 @@ PicoOnebot 严格遵循 **OneBot v11** 协议标准，支持正向 WebSocket、�
 - **监听端口**：默认为 `3001`（需确保 Docker 启动命令或 compose 文件中已映射该端口，如 `-p 3001:3001`）；
 - **Access Token**：可选，客户端连接请求头携带 `Authorization: Bearer <Token>`。
 
+登录前建立的正向连接拿到的 `self_id` 是 `0`；登录完成后这类连接会被关闭一次（关闭码 `1012`），框架重连后即使用真实 QQ 号。
+
+鉴权失败时，未携带 token 返回 HTTP `401`，token 不匹配返回 HTTP `403`（响应体 `retcode` 均为 `1403`），与 OneBot 11 规定一致。HTTP API 同样如此。
+
+**不设 token 的监听只能绑定回环地址**，并且只接受 `Host` 头是 `localhost` / `127.x.x.x` / `[::1]`（或监听自身绑定地址）的请求，其他 `Host` 一律返回 `403 forbidden host`，用来挡住浏览器的 DNS rebinding 攻击。需要经端口转发、容器名等方式访问时，请给监听配置 token。
+
 ### 3. HTTP 通信配置
 
 - **HTTP API 监听**：接收框架调用的 API（如发送消息）；
 - **HTTP POST 上报**：将收到的事件实时通过 HTTP POST 发送给下游 Webhook 接收端。
+
+HTTP API 的请求体按 `Content-Type` 解析；`Content-Type` 不是 JSON（例如 `curl -d` 默认的表单类型）但请求体本身是一个 JSON 对象时，也会按 JSON 解析。
+
+HTTP POST 上报只对**没送达**的请求重试（建连失败、写请求体失败等）；请求已经发出后的读超时、连接重置和 5xx 不再重投，避免接收端把同一事件处理多次。接收端处理较慢时，请调大 `post_timeout_ms` 或改成先回包再异步处理。
 
 ### 关于 `"***"` 掩码
 

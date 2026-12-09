@@ -691,8 +691,8 @@ object MsgCodec {
      * 实时推来的群记录 `sendNickName` 是空的,只有 `sendMemberName`(群名片);而 `get_msg` 从数据库
      * 取回的同一条记录 `sendNickName` 是有值的。以前按顺序退到 sendMemberName,结果实时事件的
      * nickname 全成了群名片,和 `get_msg` 对不上;还顺手把群名片当昵称喂进了 [NickStore]。
-     * 现在名片放到最后:先用成员缓存里的昵称(见 [pico.onebot.kernel.GroupMemberStore],首条消息可能
-     * 还没查到),再查 NickStore,实在没有才拿名片顶上,至少不是空的。
+     * 现在名片放到最后:先用本群成员缓存里的昵称,再用任意群成员资料里见过的昵称
+     * (都在 [pico.onebot.kernel.GroupMemberStore],首条消息可能还没查到),实在没有才拿名片顶上,至少不是空的。
      */
     private fun groupNickname(rec: MsgRecord, member: pico.onebot.kernel.GroupMemberCache.Member?): String {
         val nick = rec.sendNickName
@@ -702,7 +702,9 @@ object MsgCodec {
             return nick
         }
         member?.nick?.takeIf { it.isNotEmpty() }?.let { return it }
-        NickStore.of(rec.senderUid).takeIf { it.isNotEmpty() }?.let { return it }
+        // 不查 NickStore:它里面混着好友备注和别的群的名片(memberJson / onMemberInfoChange 会喂名片),
+        // 拿来当 QQ 昵称会把机器人主人的私人备注带进群事件。这里只认成员资料里的 MemberInfo.nick。
+        pico.onebot.kernel.GroupMemberStore.nickOf(rec.senderUid).takeIf { it.isNotEmpty() }?.let { return it }
         return listOf(rec.sendRemarkName, rec.sendMemberName).firstOrNull { !it.isNullOrEmpty() } ?: ""
     }
 
@@ -733,8 +735,13 @@ object MsgCodec {
             }
         }
         val peerUin = if (rec.peerUin > 0) rec.peerUin else UinUidStore.uin(rec.peerUid)
+        // 自发消息在 onAddSendMsg 时就会经管线走到这里(report_self_message 默认开),那时的 msgSeq
+        // 还是服务端未确认的占位值,可能恰好等于会话里另一条消息的真 seq;不能让它抢占 bySeq 索引,
+        // 真 seq 由确认后的 updateSeq 补写(见 MsgIdStore.assign 的 seqUnconfirmed)。
+        val isSelfRec = !rec.senderUid.isNullOrEmpty() && rec.senderUid == KernelGate.selfUid()
         val entry = MsgIdStore.assign(
-            rec.msgId, rec.msgSeq, rec.chatType, rec.peerUid ?: "", senderUin, rec.msgTime
+            rec.msgId, rec.msgSeq, rec.chatType, rec.peerUid ?: "", senderUin, rec.msgTime,
+            seqUnconfirmed = isSelfRec && rec.sendStatus != pico.onebot.kernel.SendTracker.SEND_STATUS_OK
         )
 
         val body = JSONObject()

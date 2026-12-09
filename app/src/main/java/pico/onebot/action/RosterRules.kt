@@ -45,11 +45,14 @@ internal object RosterRules {
     /**
      * 一次 `onGroupListUpdate` 推送能不能当"全量群列表"看(GroupListUpdateType:
      * REFRESHALL / GETALL / MODIFIED / REMOVE / NOTHINGCHANGE)。
-     * NOTHINGCHANGE 的意思是"和本地一样",本地快照为空(刚 reset)时它什么也说明不了,不能算全量。
+     * 只有 GETALL / REFRESHALL 算。NOTHINGCHANGE 的意思是"和内核本地库一样",不是"和我们的快照一样":
+     * reset 后先来一条只带一两个群的 MODIFIED、再来一条空的 NOTHINGCHANGE,快照非空却是残缺的,
+     * 据此判"不在群列表里"会把真实存在的群直接拒掉。宁可不开快速失败,退回去问内核。
+     * [snapshotNonEmpty] 保留参数只为调用点兼容,不再参与判断。
      */
+    @Suppress("UNUSED_PARAMETER")
     fun isFullGroupListPush(updateType: String, snapshotNonEmpty: Boolean): Boolean = when (updateType.uppercase()) {
         "GETALL", "REFRESHALL" -> true
-        "NOTHINGCHANGE" -> snapshotNonEmpty
         else -> false
     }
 }

@@ -46,7 +46,10 @@ class GroupMemberCache(
     @Synchronized
     fun put(group: Long, uid: String, role: String, title: String, nowNs: Long, nick: String = "") {
         if (group <= 0L || uid.isEmpty()) return
-        members[Key(group, uid)] = Member(role, title, nowNs, nick)
+        val key = Key(group, uid)
+        // 有些 MemberInfo 推送不带 nick(只改了名片/角色),别把之前拿到的昵称冲成空串
+        val keepNick = if (nick.isEmpty()) members[key]?.nick ?: "" else nick
+        members[key] = Member(role, title, nowNs, keepNick)
     }
 
     @Synchronized

@@ -35,4 +35,20 @@ class MsgIdStoreSeqTest {
         MsgIdStore.assign(base + 2, 700L, 1, peer, 1L, 1L, seqUnconfirmed = true)
         assertEquals(c.messageId, MsgIdStore.bySeq(1, peer, 700L)?.messageId)
     }
+
+    /** 管线先建条目(seq=0 的超时路径之后再补占位值)也不能抢占已有映射。 */
+    @Test
+    fun placeholderFilledIntoZeroSeqEntryDoesNotSteal() {
+        val base = 9_300_000_000_000L
+        val peer = "u_seqtest_" + System.nanoTime()
+        val a = MsgIdStore.assign(base + 1, 900L, 2, peer, 1L, 1L)
+        // sendElements 等 record 超时,先以 seq=0 建条目
+        val c0 = MsgIdStore.assign(base + 2, 0L, 2, peer, 1L, 1L, seqUnconfirmed = true)
+        // 管线随后带着未确认的占位 seq 进来
+        MsgIdStore.assign(base + 2, 900L, 2, peer, 1L, 1L, seqUnconfirmed = true)
+        assertSame(a, MsgIdStore.bySeq(2, peer, 900L))
+        MsgIdStore.updateSeq(base + 2, 901L)
+        assertEquals(a.messageId, MsgIdStore.bySeq(2, peer, 900L)?.messageId)
+        assertEquals(c0.messageId, MsgIdStore.bySeq(2, peer, 901L)?.messageId)
+    }
 }

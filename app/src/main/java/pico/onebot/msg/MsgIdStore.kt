@@ -121,7 +121,9 @@ object MsgIdStore {
             else -> null
         }
         val fromLegacy = (sourceFile != null && sourceFile == legacy)
-        val parsed = sourceFile?.let { readEntriesFromFile(it) }
+        // 定时落盘可能正在 io 线程上写同一个文件(onSessionLost 时 dirty 已被它清零,不会在这里排队);
+        // 拿 saveLock 等它写完再读,否则读到 rename 之前的旧文件,最近几秒的映射就永久丢了。
+        val parsed = sourceFile?.let { synchronized(saveLock) { readEntriesFromFile(it) } }
 
         val migratedSnap: SaveSnap? = synchronized(this) {
             if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
