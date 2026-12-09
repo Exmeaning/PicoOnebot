@@ -235,8 +235,21 @@ object MsgIdStore {
         }
     }
 
+    /**
+     * [seqUnconfirmed]=true 表示 msgSeq 是发送时的占位值(服务端还没分配,连发几条会共用同一个,
+     * 还可能恰好等于更早某条消息的真 seq)。占位值只在 bySeq 里该键空着时才占位,不覆盖已有映射 ——
+     * 否则那条更早消息的 seq 反查(回复解析等)会被抢走;真 seq 之后由 [updateSeq] 补写。
+     */
     @Synchronized
-    fun assign(msgId: Long, msgSeq: Long, chatType: Int, peerUid: String, senderUin: Long, time: Long): Entry {
+    fun assign(
+        msgId: Long,
+        msgSeq: Long,
+        chatType: Int,
+        peerUid: String,
+        senderUin: Long,
+        time: Long,
+        seqUnconfirmed: Boolean = false
+    ): Entry {
         if (msgId != 0L) {
             byMsgId[msgId]?.let { existing ->
                 val newSeq = if (existing.msgSeq == 0L && msgSeq != 0L) msgSeq else existing.msgSeq
@@ -268,14 +281,14 @@ object MsgIdStore {
                     if (bySeq[oldSk] === existing) bySeq.remove(oldSk)
                 }
                 if (updated.msgSeq != 0L) {
-                    bySeq[seqKey(updated.chatType, updated.peerUid, updated.msgSeq)] = updated
+                    indexSeqLocked(updated, seqUnconfirmed)
                 }
                 markDirtyLocked()
                 return updated
             }
         }
         val e = Entry(nextId(), msgId, msgSeq, chatType, peerUid, senderUin, time)
-        put(e)
+        put(e, seqIfAbsent = seqUnconfirmed)
         markDirtyLocked()
         return e
     }
@@ -326,10 +339,19 @@ object MsgIdStore {
     @Synchronized
     fun size(): Int = byMessageId.size
 
-    private fun put(e: Entry, bumpCounter: Boolean = true) {
+    private fun indexSeqLocked(e: Entry, ifAbsent: Boolean) {
+        val sk = seqKey(e.chatType, e.peerUid, e.msgSeq)
+        if (ifAbsent) {
+            val cur = bySeq[sk]
+            if (cur != null && cur.msgId != e.msgId) return
+        }
+        bySeq[sk] = e
+    }
+
+    private fun put(e: Entry, bumpCounter: Boolean = true, seqIfAbsent: Boolean = false) {
         byMessageId[e.messageId] = e
         if (e.msgId != 0L) byMsgId[e.msgId] = e
-        if (e.msgSeq != 0L) bySeq[seqKey(e.chatType, e.peerUid, e.msgSeq)] = e
+        if (e.msgSeq != 0L) indexSeqLocked(e, seqIfAbsent)
         if (bumpCounter && e.messageId >= counter) counter = MsgIdCounter.next(e.messageId)
         while (byMessageId.size > CAP) {
             val it = byMessageId.entries.iterator()

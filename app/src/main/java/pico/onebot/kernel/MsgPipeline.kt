@@ -28,8 +28,15 @@ object MsgPipeline {
      */
     private const val REPLAY_WINDOW_SEC = 600L
 
+    private const val PENDING_EMPTY_CAP = 1024
+
     private val seen = LinkedHashSet<Long>()
     private val recalled = LinkedHashSet<Long>()
+
+    // 以空记录到达、被当垃圾丢掉(没进去重表)的 msgId。它们之后若被 onMsgInfoListUpdate 补齐,
+    // 是**从没投过**的消息,补投不受 REPLAY_WINDOW_SEC 限制 —— 停机后重新上线时离线消息的
+    // msgTime 本来就老,只看时间会把"先空后补"的离线消息悄悄丢掉。
+    private val pendingEmpty = LinkedHashSet<Long>()
 
     private val queueLock = Any()
     private val pipelineEpoch = AtomicLong(0L)
@@ -93,6 +100,7 @@ object MsgPipeline {
         }
         synchronized(seen) { seen.clear() }
         synchronized(recalled) { recalled.clear() }
+        synchronized(pendingEmpty) { pendingEmpty.clear() }
         PicoLog.d("msg pipeline reset")
     }
 
@@ -212,6 +220,7 @@ object MsgPipeline {
         // 放它过去就会变成一条 user_id=0、message=[] 的垃圾事件,还白占一个 message_id。
         if ((rec.elements?.size ?: 0) == 0) {
             droppedJunk.incrementAndGet()
+            markPendingEmpty(rec.msgId)
             if (PicoLog.debugEnabled) PicoLog.d("drop empty record " + digest(rec))
             return
         }
@@ -227,6 +236,7 @@ object MsgPipeline {
 
         val body = MsgCodec.toMessageBody(rec) ?: run {
             droppedJunk.incrementAndGet()
+            markPendingEmpty(rec.msgId)
             if (PicoLog.debugEnabled) PicoLog.d("drop empty decoded record " + digest(rec))
             return
         }
@@ -320,8 +330,10 @@ object MsgPipeline {
         }
         // 未被去重闸放行过的更新(例如离线消息先 update 后 add,或初始空记录后续补齐)也要能成为 message。
         // 但只补投新近的:旧消息的更新(表情回应等)不是新消息,见 REPLAY_WINDOW_SEC。
+        // 例外是本进程见过它以空记录到达(pendingEmpty):那是从没投过的消息,无论多老都要补投。
         if (rec.recallTime <= 0 && !seenContains(rec.msgId) && (rec.elements?.size ?: 0) > 0) {
-            if (!isFreshForReplay(rec.msgTime, System.currentTimeMillis() / 1000L, REPLAY_WINDOW_SEC)) {
+            val wasEmpty = takePendingEmpty(rec.msgId)
+            if (!replayAllowed(wasEmpty, rec.msgTime, System.currentTimeMillis() / 1000L, REPLAY_WINDOW_SEC)) {
                 droppedStaleUpdate.incrementAndGet()
                 if (PicoLog.debugEnabled) PicoLog.d("skip stale update " + digest(rec))
                 return
@@ -334,6 +346,9 @@ object MsgPipeline {
      * 更新记录能否补投为 message。msgTime 缺失(<=0)时无从判断,保持旧行为放行;
      * 时间在未来(时钟偏差)也放行。
      */
+    internal fun replayAllowed(wasPendingEmpty: Boolean, msgTimeSec: Long, nowSec: Long, windowSec: Long): Boolean =
+        wasPendingEmpty || isFreshForReplay(msgTimeSec, nowSec, windowSec)
+
     internal fun isFreshForReplay(msgTimeSec: Long, nowSec: Long, windowSec: Long): Boolean {
         if (msgTimeSec <= 0L) return true
         return msgTimeSec >= nowSec - windowSec
@@ -369,6 +384,22 @@ object MsgPipeline {
         trim(seen)
         true
     }
+
+    private fun markPendingEmpty(msgId: Long) {
+        if (msgId == 0L) return
+        synchronized(pendingEmpty) {
+            pendingEmpty.add(msgId)
+            while (pendingEmpty.size > PENDING_EMPTY_CAP) {
+                val it = pendingEmpty.iterator()
+                if (!it.hasNext()) break
+                it.next()
+                it.remove()
+            }
+        }
+    }
+
+    private fun takePendingEmpty(msgId: Long): Boolean =
+        msgId != 0L && synchronized(pendingEmpty) { pendingEmpty.remove(msgId) }
 
     private fun seenContains(msgId: Long): Boolean = synchronized(seen) { seen.contains(msgId) }
 

@@ -191,6 +191,16 @@ object MsgActions {
             } else {
                 SendTracker.awaitConfirmed(msgId, CONFIRM_WAIT_MS)
             }
+            // 等确认期间服务端拒收的话,onSendError 会以 null 提前放行确认等待 —— 这里不再结一次账,
+            // 就会对一条投递失败的消息回 ok(失败记录只能等 TTL 过期)。
+            if (confirmedRec == null) {
+                SendTracker.takeFailure(msgId)?.let { late ->
+                    return Ob.failed(
+                        Ob.RC_KERNEL_ERROR,
+                        "内核受理后投递失败 code=" + late.code + " " + late.msg
+                    )
+                }
+            }
             val seqRec = confirmedRec ?: record
             // 登记必须在 forget 之前:确认更新若恰好在"读确认"和登记之间到达,SendTracker 这边漏了,
             // 但管道线程处理它一定在登记之后,updateSeq 能找到条目;反过来下面的二次检查兜住更早到的。
@@ -200,7 +210,8 @@ object MsgActions {
                 chatType,
                 contact.peerUid ?: "",
                 KernelGate.selfUin(),
-                seqRec?.msgTime ?: (System.currentTimeMillis() / 1000)
+                seqRec?.msgTime ?: (System.currentTimeMillis() / 1000),
+                seqUnconfirmed = confirmedRec == null
             )
             if (confirmedRec != null) {
                 MsgIdStore.updateSeq(msgId, confirmedRec.msgSeq)

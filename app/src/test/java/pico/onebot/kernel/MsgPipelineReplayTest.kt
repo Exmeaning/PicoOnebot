@@ -26,4 +26,12 @@ class MsgPipelineReplayTest {
         assertTrue(MsgPipeline.isFreshForReplay(0, now, 600))
         assertTrue(MsgPipeline.isFreshForReplay(now + 120, now, 600))
     }
+
+    @Test
+    fun pendingEmptyRecordIsReplayedRegardlessOfAge() {
+        // 空 add 被丢弃后,一小时前的离线消息由 update 补齐元素:从没投过,必须投出
+        assertTrue(MsgPipeline.replayAllowed(true, now - 3_600, now, 600))
+        assertFalse(MsgPipeline.replayAllowed(false, now - 3_600, now, 600))
+        assertTrue(MsgPipeline.replayAllowed(false, now - 30, now, 600))
+    }
 }
