@@ -154,4 +154,41 @@ class ForwardPlanTest {
         val r = plan(listOf(Node("A", listOf(t("  "))), Node("A", listOf(t("\n")))), header = "H")
         assertEquals(0, r.size)
     }
+
+    private fun texts(r: List<List<Piece<String>>>) = r.map { m -> m.joinToString("") { (it as Piece.Text).text } }
+
+    @Test
+    fun blankPaddingAfterLabelIsBoundedAndWordsStayWhole() {
+        val r = plan(listOf(Node("A", listOf(t("x"))), Node("B", listOf(t("\n".repeat(3000) + "hello")))), maxBytes = 512)
+        val msgs = texts(r)
+        for (m in msgs) assertTrue(ForwardPlan.utf8Len(m) <= 512)
+        assertTrue(msgs.any { it.endsWith("hello") })
+    }
+
+    @Test
+    fun skippedLabelDoesNotSuppressNextPrefix() {
+        val r1 = plan(listOf(Node("A", listOf(t("hi"))), Node("B", listOf(t("  "))), Node("B", listOf(t("x")))))
+        assertEquals("A: hi\nB: x", render(r1))
+        val r2 = plan(listOf(Node("A", listOf(Item.Alone("card"))), Node("A", listOf(t("hi"))), Node("B", listOf(t("yo")))))
+        assertEquals("<card> | A: hi\nB: yo", render(r2))
+    }
+
+    @Test
+    fun lineThatFitsAloneIsNotHardSplitBecauseOfLabel() {
+        val r = plan(listOf(Node("A", listOf(t("a".repeat(400)))), Node("BBBBBBBBBB", listOf(t("b".repeat(505))))), maxBytes = 512)
+        assertEquals(2, r.size)
+        assertEquals("BBBBBBBBBB: " + "b".repeat(505), texts(r)[1])
+    }
+
+    @Test
+    fun blankLineThatDoesNotFitBreaksMessage() {
+        val r = plan(listOf(Node("", listOf(t("a".repeat(500) + "\n" + " ".repeat(20) + "\n" + "bb")))), maxBytes = 512)
+        assertEquals(listOf("a".repeat(500), "bb"), texts(r))
+    }
+
+    @Test
+    fun hugeMaxMessagesDoesNotOverflow() {
+        val r = plan(listOf(Node("A", listOf(t("x"))), Node("B", listOf(Item.Alone("v")))), maxMessages = Int.MAX_VALUE)
+        assertEquals(2, r.size)
+    }
 }

@@ -193,7 +193,7 @@ object ForwardActions {
             ForwardPlan.plan(
                 nodes, header, separate,
                 maxBytes = Config.int("forward_max_bytes", DEFAULT_MAX_BYTES),
-                maxMessages = baseline + extra,
+                maxMessages = if (extra > Int.MAX_VALUE - baseline) Int.MAX_VALUE else baseline + extra,
             )
         } catch (t: ForwardPlan.TooManyMessages) {
             return Ob.failed(

@@ -54,16 +54,16 @@ object ForwardPlan {
         val b = Builder<T>(limit)
         val showNames = nodes.map { it.name }.filter { it.isNotEmpty() }.distinct().size > 1
         if (header.isNotEmpty() && !separate) b.header(header + "\n")
-        var prevName: String? = null
         for (n in nodes) {
             if (separate) b.flush()
-            val withName = showNames && n.name.isNotEmpty() && (separate || n.name != prevName)
+            // 和"上一个**真正显示出来的**名字"比:只有卡片/空白的节点名字没印出来,不能算数
+            val withName = showNames && n.name.isNotEmpty() && (separate || n.name != b.shownName)
             val sep = when {
                 !b.hasContent -> ""
                 showNames -> "\n"
                 else -> "\n\n"
             }
-            b.label(sep + (if (withName) n.name + ": " else ""))
+            b.label(sep + (if (withName) n.name + ": " else ""), if (withName) n.name else null)
             for (item in n.items) {
                 when (item) {
                     is Item.Text -> b.text(item.text)
@@ -71,7 +71,6 @@ object ForwardPlan {
                     is Item.Alone -> b.alone(item.element)
                 }
             }
-            prevName = n.name
         }
         b.flush()
         val out = b.messages
@@ -166,7 +165,14 @@ object ForwardPlan {
         private val pendingText = StringBuilder()
         private var bytes = 0
         private var headerLead = ""
-        private val nodeLead = StringBuilder()
+        private var nodeLead = ""
+        private var leadName: String? = null
+        /** 引导文字后面跟着的空行;装不下时最先丢掉的就是它们。 */
+        private val leadPad = StringBuilder()
+
+        /** 最近一次真正输出到消息里的名字前缀。 */
+        var shownName: String? = null
+            private set
 
         /** 当前这条里是否已有真正的内容(非空白文字或元素)。 */
         var hasContent = false
@@ -176,18 +182,25 @@ object ForwardPlan {
             headerLead = s
         }
 
-        /** 新节点的引导文字;上一个节点没用掉的(它只有独占元素)作废。 */
-        fun label(s: String) {
-            nodeLead.setLength(0)
-            nodeLead.append(s)
+        /** 新节点的引导文字;上一个节点没用掉的(它只有独占元素或空白)作废。 */
+        fun label(s: String, name: String?) {
+            nodeLead = s
+            leadName = name
+            leadPad.setLength(0)
         }
 
-        private fun leadBytes() = utf8Len(headerLead) + utf8Len(nodeLead)
+        private fun hasLead() = headerLead.isNotEmpty() || nodeLead.isNotEmpty()
+        private fun leadBytes() = utf8Len(headerLead) + utf8Len(nodeLead) + utf8Len(leadPad)
 
-        private fun takeLead() {
-            val lead = headerLead + nodeLead
+        /** 引导文字落进当前这条;要放 [need] 字节内容而装不下时先丢掉跟在后面的空行。 */
+        private fun takeLead(need: Int) {
+            if (bytes + leadBytes() + need > maxBytes) leadPad.setLength(0)
+            val lead = headerLead + nodeLead + leadPad
+            if (leadName != null && nodeLead.isNotEmpty()) shownName = leadName
             headerLead = ""
-            nodeLead.setLength(0)
+            nodeLead = ""
+            leadName = null
+            leadPad.setLength(0)
             if (lead.isEmpty()) return
             pendingText.append(lead); bytes += utf8Len(lead)
         }
@@ -198,16 +211,20 @@ object ForwardPlan {
             for (line in splitKeepNewline(s)) {
                 val lb = utf8Len(line)
                 if (line.isBlank()) {
-                    // 空行跟着引导文字走;消息开头的空行没有意义
+                    // 空行跟着引导文字走(装不下就不要了);消息开头的空行没有意义;
+                    // 消息中间的空行装不下就在这里断开,别让后面的行跨过它塞进同一条
                     when {
-                        headerLead.isNotEmpty() || nodeLead.isNotEmpty() -> nodeLead.append(line)
-                        hasContent && bytes + lb <= maxBytes -> { pendingText.append(line); bytes += lb }
+                        hasLead() -> if (bytes + leadBytes() + lb <= maxBytes) leadPad.append(line)
+                        !hasContent -> {}
+                        bytes + lb <= maxBytes -> { pendingText.append(line); bytes += lb }
+                        else -> flush()
                     }
                     continue
                 }
                 if (bytes + leadBytes() + lb > maxBytes && hasContent) flush()
-                takeLead()
-                if (bytes + lb <= maxBytes) {
+                takeLead(lb)
+                // 引导文字很短(名字/抬头),一行本身装得下就整行放,宁可略超一点也不在行中间切
+                if (bytes + lb <= maxBytes || lb <= maxBytes) {
                     pendingText.append(line); bytes += lb; hasContent = true
                     continue
                 }
@@ -232,7 +249,7 @@ object ForwardPlan {
         fun inline(e: T, cost: Int) {
             val c = cost.coerceAtLeast(0)
             if (bytes + leadBytes() + c > maxBytes && hasContent) flush()
-            takeLead()
+            takeLead(c)
             commitText()
             cur.add(Piece.Elem(e)); bytes += c; hasContent = true
         }
