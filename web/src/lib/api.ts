@@ -194,7 +194,7 @@ function isLogLevel(value: unknown): value is LogLevel {
 }
 
 function isForwardMode(value: unknown): value is ForwardMode {
-  return value === "merge_one" || value === "separate" || value === "silent";
+  return value === "merge_one" || value === "separate" || value === "error" || value === "silent";
 }
 
 function isMessageFormat(value: unknown): value is MessageFormat {

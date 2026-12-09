@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * OneBot message segment / CQ 码  ⇄  NT `MsgElement[]`。
  *
- * 发送侧支持 text / at / face / reply / image / record / video / file;
+ * 发送侧支持 text / at / face / reply / image / record / video / file,以及复用已有 resId 的 forward;
  * 媒体走 [pico.onebot.media.MediaBuilder](拷进内核缓存路径 + 填元信息,上传由内核在
  * `sendMsg` 时顺带完成,**不需要预先上传**)。剩下真做不到的段仍旧**明确报 1404**,
  * 绝不静默丢内容。
@@ -210,7 +210,9 @@ object MsgCodec {
             // MultiForwardMsgElement —— 原样透出去上游只会看到一坨 json,认不出这是转发。
             val resId = multiMsgResId(raw)
             if (resId != null) {
-                if (ctx != null) ForwardStore.put(resId, ctx.chatType, ctx.peerUid, ctx.msgId)
+                // 同一个 resId 现在可以被机器人复用发到别的会话(见 ForwardCard)。卡片副本不覆盖已有的登记:
+                // 副本可能是投递失败的本地记录,覆盖后 get_forward_msg / 再次复用都会去拉那条坏记录
+                if (ctx != null) ForwardStore.put(resId, ctx.chatType, ctx.peerUid, ctx.msgId, keepExisting = true)
                 seg("forward", JSONObject().put("id", resId))
             } else {
                 seg("json", JSONObject().put("data", raw))
@@ -518,6 +520,12 @@ object MsgCodec {
                 "video" -> out.add(MediaBuilder.video(sourceOf(data, "video")))
                 "file" -> out.add(
                     MediaBuilder.file(sourceOf(data, "file"), optNonNullString(data, "name"))
+                )
+                // 只能复用已存在的转发包(resId),新建转发包的上传在手表产品上被拒;见 ForwardCard
+                "forward" -> out.add(
+                    ForwardCard.fromResId(
+                        optNonNullString(data, "id").ifEmpty { optNonNullString(data, "res_id") }
+                    )
                 )
                 else -> throw UnsupportedSegment(type)
             }

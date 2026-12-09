@@ -94,3 +94,28 @@ adb shell getprop ro.product.cpu.abilist
 - [Docker 一体化容器](/deploy/docker) 或 Waydroid。
 
 详细步骤见 [纯 64 位设备的备选方案](/deploy/apk#无法安装-纯-64-位设备的备选方案)。
+
+---
+
+## 消息发送
+
+### 10. 发送合并转发后群里收到的是普通消息，不是聊天记录卡片？ {#forward}
+**原因**：手表 QQ 这个产品没有上传合并转发内容的权限（服务端返回 `-10122 Product does not have permission to access cmd`），所以**新内容**的合并转发（`send_group_forward_msg` / `send_private_forward_msg` 里自定义 `content` 的节点）发不出卡片，只能降级。同理，单条消息的体积也有上限：文字超过约 8KB 会被服务端直接拒收，不会像其他协议那样自动转成长消息。
+
+**降级方式**（WebUI「合并转发降级方式」或配置 `general.forwardMode`，单次调用也可以传 `mode` 参数覆盖）：
+
+| 模式 | 行为 |
+| --- | --- |
+| `merge_one`（默认） | 把所有节点拼成普通消息发出。所有节点同名时不加「名字:」前缀，否则只在换人时标注；超过单条上限自动拆成几条；语音、文件、视频、卡片各自单独一条 |
+| `separate` | 每个节点各发一条（同样按上限拆分） |
+| `error` | 直接返回失败（retcode `1404`），由机器人框架走自己的回退方案（例如渲染成图片） |
+| `silent` | 什么都不发，直接返回成功 |
+
+相关配置：`general.forwardMergeHeader`（拼接时的抬头，默认 `〔合并转发〕`，留空则不加）、`general.forwardMaxBytes`（单条消息文字上限，默认 `7000` 字节）、`general.forwardMaxMessages`（超长内容最多拆成几条，默认 `10`，超过则整次调用失败、一条都不发；`separate` 的每个节点、语音/卡片等本来就单独成条的不占这个额度）。配置里的模式写错时按 `merge_one` 处理；单次调用传了不认识的 `mode` 会返回参数错误。
+
+**能发出真卡片的情况**：转发服务端上**已经存在**的合并转发。
+- 在 `send_msg` 里发送 `{"type": "forward", "data": {"id": "<resId>"}}`（resId 来自收到的 `forward` 段）。该段只能单独成条；
+- 节点用 `{"type": "node", "data": {"id": <message_id>}}` 引用一条本身就是合并转发的消息；
+- `forward_group_single_msg` / `forward_friend_single_msg` 转发一条已有消息（普通消息走内核原生转发，合并转发消息发出同一张卡片）。
+
+目前只在同一个群里实测过卡片能正常点开，跨群 / 跨私聊转发尚未验证。

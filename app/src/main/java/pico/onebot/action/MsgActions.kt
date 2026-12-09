@@ -125,6 +125,10 @@ object MsgActions {
             return Ob.failed(Ob.RC_BAD_PARAM, "message 解析失败: " + t.javaClass.simpleName + " " + t.message)
         }
         if (elements.isEmpty()) return Ob.failed(Ob.RC_BAD_PARAM, "message 为空")
+        // 卡片(forward 段生成的 ark)在 QQ 里只能独占一条,和别的段拼在一起会被内核/服务端整条拒掉
+        if (elements.size > 1 && elements.any { it.elementType == MsgCodec.T_ARK }) {
+            return Ob.failed(Ob.RC_BAD_PARAM, "forward 段只能单独发送,不能和其他消息段放在同一条里")
+        }
         return sendElements(contact, chatType, elements)
     }
 
@@ -180,7 +184,7 @@ object MsgActions {
             if (failure != null) {
                 return Ob.failed(
                     Ob.RC_KERNEL_ERROR,
-                    "内核受理后投递失败 code=" + failure.code + " " + failure.msg
+                    "内核受理后投递失败 code=" + failure.code + " " + failure.msg + oversizeHint(elements)
                 )
             }
             // onAddSendMsg 那条记录的 msgSeq 是占位值(服务端还没分配,连发几条会共用同一个),
@@ -197,7 +201,7 @@ object MsgActions {
                 SendTracker.takeFailure(msgId)?.let { late ->
                     return Ob.failed(
                         Ob.RC_KERNEL_ERROR,
-                        "内核受理后投递失败 code=" + late.code + " " + late.msg
+                        "内核受理后投递失败 code=" + late.code + " " + late.msg + oversizeHint(elements)
                     )
                 }
             }
@@ -225,6 +229,21 @@ object MsgActions {
         PicoLog.i("sent msgId=$msgId message_id=" + entry.messageId + " seq=" + finalEntry.msgSeq)
         pico.onebot.core.Counters.onSent()
         return Ob.ok(JSONObject().put("message_id", entry.messageId).put("msg_id", msgId.toString()))
+    }
+
+    /**
+     * 手表协议单条消息有体积上限,超过的服务端直接拒收(`rsp_code 10`),不会像别的协议那样
+     * 自动转成长消息上传(那条命令被产品权限拦了)。失败时文字明显偏长,就把原因说出来。
+     */
+    private fun oversizeHint(elements: List<MsgElement>): String {
+        var bytes = 0
+        for (e in elements) {
+            if (e.elementType == MsgCodec.T_TEXT) bytes += ForwardPlan.utf8Len(e.textElement?.content ?: "")
+        }
+        val limit = Config.int("forward_max_bytes", ForwardActions.DEFAULT_MAX_BYTES)
+        return if (bytes > limit) {
+            "(文字约 $bytes 字节,手表协议单条消息超过约 8KB 会被服务端拒收,请拆成几条发送)"
+        } else ""
     }
 
     // ---------------- 撤回 / 取回 ----------------
@@ -310,6 +329,7 @@ object MsgActions {
 
         val records = r.records ?: ArrayList()
         val nodes = JSONArray()
+        val messages = JSONArray()
         // 内层记录里再出现的转发,登记时继承本次的根消息,父消息则是承载它的那条内层记录
         val root = ForwardStore.Root(chatType, peerUid, msgId)
         for (rec in records) {
@@ -322,6 +342,10 @@ object MsgActions {
             val uin = if (rec.senderUin > 0) rec.senderUin else UinUidStore.uin(rec.senderUid)
             val nick = listOf(rec.sendNickName, rec.sendMemberName, rec.sendRemarkName)
                 .firstOrNull { !it.isNullOrEmpty() } ?: NickStore.of(rec.senderUid)
+            val segments = ForwardStore.withRoot(root) {
+                MsgCodec.toSegments(rec.elements, rec, inForward = true)
+            }
+            val content = MsgCodec.formatted(segments)
             nodes.put(
                 JSONObject().put("type", "node").put(
                     "data",
@@ -329,14 +353,10 @@ object MsgActions {
                         .put("user_id", uin)
                         .put("nickname", nick)
                         .put("time", rec.msgTime)
-                        .put(
-                            "content",
-                            ForwardStore.withRoot(root) {
-                                MsgCodec.formatted(MsgCodec.toSegments(rec.elements, rec, inForward = true))
-                            }
-                        )
+                        .put("content", content)
                 )
             )
+            messages.put(forwardMessageObject(rec, chatType, peerUid, uin, nick, segments, content))
         }
         PicoLog.d(
             "get_forward_msg msgId=" + msgId + " parent=" + parentMsgId + " nodes=" + nodes.length() +
@@ -345,9 +365,46 @@ object MsgActions {
                         "/" + (r.elements?.firstOrNull()?.elementType ?: -1)
                 }.take(160)
         )
-        // OneBot 11 文档用 message,但 go-cqhttp/NapCat/LLOneBot/Lagrange 及 AstrBot 等读的是 messages。
-        // 两个键指向同一个数组,哪边都认得。
-        return Ob.ok(JSONObject().put("message", nodes).put("messages", nodes))
+        // 两个键的形态不同,不能指向同一个数组:
+        // - message:OneBot 11 文档与 Lagrange 的形态,node 段数组(data 里 user_id/nickname/time/content);
+        // - messages:go-cqhttp / NapCat 的形态,**消息对象**数组。下游(如 lunabot)看到 messages 就按
+        //   NapCat 解析,逐条读 message / sender.nickname / user_id / time / message_id;
+        //   v0.23 曾让 messages 也指向 node 段数组,这些下游读转发时全部 KeyError。
+        return Ob.ok(JSONObject().put("message", nodes).put("messages", messages))
+    }
+
+    /**
+     * 合并转发里的一条内层记录 → go-cqhttp / NapCat 风格的消息对象。
+     * 内层记录不是会话里的真实消息,没有可用的 message_id(拿去 get_msg 也查不到),
+     * 所以 message_id / real_id 给 0;`message` 永远是段数组(NapCat 如此,下游按数组遍历),
+     * `content` 沿用 go-cqhttp 的字段名,形态随 message_format。
+     */
+    private fun forwardMessageObject(
+        rec: MsgRecord,
+        rootChatType: Int,
+        rootPeerUid: String,
+        uin: Long,
+        nick: String,
+        segments: JSONArray,
+        content: Any
+    ): JSONObject {
+        val isGroup = rootChatType == 2
+        val sender = JSONObject().put("user_id", uin).put("nickname", nick)
+        if (isGroup) sender.put("card", rec.sendMemberName ?: "")
+        val o = JSONObject()
+            .put("message_id", 0)
+            .put("real_id", 0)
+            .put("message_seq", rec.msgSeq)
+            .put("time", rec.msgTime)
+            .put("user_id", uin)
+            .put("message_type", if (isGroup) "group" else "private")
+            .put("sender", sender)
+            .put("message", segments)
+            .put("raw_message", MsgCodec.toCq(segments))
+            .put("content", content)
+            .put("font", 0)
+        if (isGroup) o.put("group_id", rootPeerUid.toLongOrNull() ?: 0L)
+        return o
     }
 
     private fun getMsg(p: JSONObject): JSONObject {

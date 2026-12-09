@@ -91,7 +91,7 @@ export interface NetworkConfig {
   httpClients: HttpClient[];
 }
 
-export type ForwardMode = "merge_one" | "separate" | "silent";
+export type ForwardMode = "merge_one" | "separate" | "error" | "silent";
 
 /** 进程级消息格式:对全部连接生效(不是每条连接各自的开关)。 */
 export type MessageFormat = "array" | "string";

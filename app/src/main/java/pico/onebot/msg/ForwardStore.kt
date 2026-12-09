@@ -47,9 +47,9 @@ object ForwardStore {
      * 登记 resId。chatType/peerUid/msgId 是承载转发元素的那条记录自己的会话和 msgId;
      * 若当前线程挂着根上下文(正在解码某个转发的内层记录),改记为 (根会话, 根 msgId, 父=msgId)。
      */
-    fun put(resId: String?, chatType: Int, peerUid: String?, msgId: Long) {
+    fun put(resId: String?, chatType: Int, peerUid: String?, msgId: Long, keepExisting: Boolean = false) {
         if (resId.isNullOrEmpty() || msgId == 0L) return
-        putRef(resId, resolveRef(currentRoot.get(), chatType, peerUid, msgId))
+        putRef(resId, resolveRef(currentRoot.get(), chatType, peerUid, msgId), keepExisting)
     }
 
     internal fun resolveRef(root: Root?, chatType: Int, peerUid: String?, msgId: Long): Ref =
@@ -60,7 +60,8 @@ object ForwardStore {
         }
 
     @Synchronized
-    private fun putRef(resId: String, ref: Ref) {
+    private fun putRef(resId: String, ref: Ref, keepExisting: Boolean) {
+        if (keepExisting && map.containsKey(resId)) return
         map[resId] = ref
         while (map.size > CAP) {
             val it = map.entries.iterator()

@@ -499,6 +499,8 @@ object Config {
         g.remove("showPanelOnStart")
         if (!g.has("forwardMode") || g.isNull("forwardMode")) g.put("forwardMode", "merge_one")
         if (!g.has("forwardMergeHeader") || g.isNull("forwardMergeHeader")) g.put("forwardMergeHeader", "〔合并转发〕")
+        if (!g.has("forwardMaxBytes") || g.isNull("forwardMaxBytes")) g.put("forwardMaxBytes", 7000)
+        if (!g.has("forwardMaxMessages") || g.isNull("forwardMaxMessages")) g.put("forwardMaxMessages", 10)
         if (!g.has("mediaBaseUrl") || g.isNull("mediaBaseUrl")) g.put("mediaBaseUrl", "")
         if (!g.has("mediaBase64Limit") || g.isNull("mediaBase64Limit")) g.put("mediaBase64Limit", 4L * 1024 * 1024)
         if (!g.has("media_download_timeout_ms") || g.isNull("media_download_timeout_ms")) g.put("media_download_timeout_ms", 300000L)

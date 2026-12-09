@@ -56,4 +56,13 @@ class ForwardStoreTest {
         assertNull(ForwardStore.locate("z"))
         assertEquals(0, ForwardStore.size())
     }
+
+    @Test
+    fun cardCopyDoesNotOverrideOriginalSource() {
+        ForwardStore.put("res-x", 2, "groupA", 1L)
+        ForwardStore.put("res-x", 2, "groupB", 2L, keepExisting = true)
+        assertEquals("groupA", ForwardStore.locate("res-x")!!.peerUid)
+        ForwardStore.put("res-y", 2, "groupB", 3L, keepExisting = true)
+        assertEquals("groupB", ForwardStore.locate("res-y")!!.peerUid)
+    }
 }
