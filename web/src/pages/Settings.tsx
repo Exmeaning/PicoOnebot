@@ -39,7 +39,7 @@ function isLogLevel(value: string): value is LogLevel {
 }
 
 function isForwardMode(value: string): value is ForwardMode {
-  return value === "merge_one" || value === "separate" || value === "silent";
+  return value === "merge_one" || value === "separate" || value === "error" || value === "silent";
 }
 
 function isMessageFormat(value: string): value is MessageFormat {
@@ -447,7 +447,7 @@ export function Settings({
                       ))}
                     </Select>
                   </Field>
-                  <Field label="合并转发降级方式" htmlFor={`${idPrefix}-forward-mode`} hint="手表协议发不了真合并转发，只能降级">
+                  <Field label="合并转发降级方式" htmlFor={`${idPrefix}-forward-mode`} hint="手表协议发不了新的合并转发，只能降级；超长内容自动拆成几条">
                     <Select
                       id={`${idPrefix}-forward-mode`}
                       value={g.forwardMode}
@@ -457,6 +457,7 @@ export function Settings({
                     >
                       <option value="merge_one">merge_one · 拼成一条</option>
                       <option value="separate">separate · 逐条发</option>
+                      <option value="error">error · 返回失败（交给框架回退）</option>
                       <option value="silent">silent · 丢弃</option>
                     </Select>
                   </Field>

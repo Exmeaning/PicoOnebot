@@ -125,6 +125,10 @@ object MsgActions {
             return Ob.failed(Ob.RC_BAD_PARAM, "message 解析失败: " + t.javaClass.simpleName + " " + t.message)
         }
         if (elements.isEmpty()) return Ob.failed(Ob.RC_BAD_PARAM, "message 为空")
+        // 卡片(forward 段生成的 ark)在 QQ 里只能独占一条,和别的段拼在一起会被内核/服务端整条拒掉
+        if (elements.size > 1 && elements.any { it.elementType == MsgCodec.T_ARK }) {
+            return Ob.failed(Ob.RC_BAD_PARAM, "forward 段只能单独发送,不能和其他消息段放在同一条里")
+        }
         return sendElements(contact, chatType, elements)
     }
 
@@ -180,7 +184,7 @@ object MsgActions {
             if (failure != null) {
                 return Ob.failed(
                     Ob.RC_KERNEL_ERROR,
-                    "内核受理后投递失败 code=" + failure.code + " " + failure.msg
+                    "内核受理后投递失败 code=" + failure.code + " " + failure.msg + oversizeHint(elements)
                 )
             }
             // onAddSendMsg 那条记录的 msgSeq 是占位值(服务端还没分配,连发几条会共用同一个),
@@ -197,7 +201,7 @@ object MsgActions {
                 SendTracker.takeFailure(msgId)?.let { late ->
                     return Ob.failed(
                         Ob.RC_KERNEL_ERROR,
-                        "内核受理后投递失败 code=" + late.code + " " + late.msg
+                        "内核受理后投递失败 code=" + late.code + " " + late.msg + oversizeHint(elements)
                     )
                 }
             }
@@ -225,6 +229,21 @@ object MsgActions {
         PicoLog.i("sent msgId=$msgId message_id=" + entry.messageId + " seq=" + finalEntry.msgSeq)
         pico.onebot.core.Counters.onSent()
         return Ob.ok(JSONObject().put("message_id", entry.messageId).put("msg_id", msgId.toString()))
+    }
+
+    /**
+     * 手表协议单条消息有体积上限,超过的服务端直接拒收(`rsp_code 10`),不会像别的协议那样
+     * 自动转成长消息上传(那条命令被产品权限拦了)。失败时文字明显偏长,就把原因说出来。
+     */
+    private fun oversizeHint(elements: List<MsgElement>): String {
+        var bytes = 0
+        for (e in elements) {
+            if (e.elementType == MsgCodec.T_TEXT) bytes += ForwardPlan.utf8Len(e.textElement?.content ?: "")
+        }
+        val limit = Config.int("forward_max_bytes", ForwardActions.DEFAULT_MAX_BYTES)
+        return if (bytes > limit) {
+            "(文字约 $bytes 字节,手表协议单条消息超过约 8KB 会被服务端拒收,请拆成几条发送)"
+        } else ""
     }
 
     // ---------------- 撤回 / 取回 ----------------
