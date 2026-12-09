@@ -135,6 +135,22 @@ object ContactStore {
     /** 只看已有快照,**绝不**向内核要 —— 给消息管线这种不能等的调用方用。 */
     fun cachedGroup(code: Long): GroupSimpleInfo? = groups[code]
 
+    /** 群详情快照,同样**不**向内核要。群列表接口用它补群主,不能为每个群都去拉一次详情。 */
+    fun cachedGroupDetail(code: Long): GroupDetailInfo? = groupDetails[code]
+
+    /**
+     * 群列表已加载过、且快照里确实没有这个群 —— 可以直接判定"不是本账号的群",不必再去等内核。
+     * 列表还没加载过时返回 false(不知道),调用方照常走内核。
+     */
+    fun knownNotInGroupList(code: Long): Boolean = groupListLoaded && !groups.containsKey(code)
+
+    /** 已知群人数:群列表快照优先,没有再看群详情快照;都不知道返回 0。只读缓存。 */
+    fun knownMemberCount(code: Long): Int {
+        val n = groups[code]?.memberCount ?: 0
+        if (n > 0) return n
+        return groupDetails[code]?.memberNum ?: 0
+    }
+
     fun group(code: Long, refresh: Boolean = false): GroupSimpleInfo? {
         if (!refresh) groups[code]?.let { return it }
         groups(refresh = true)
@@ -219,6 +235,9 @@ object ContactStore {
     // ---------------- 好友 ----------------
 
     class Friend(val uid: String, val uin: Long, val nick: String, val remark: String)
+
+    /** 监听器推回来的好友资料,只读缓存;给 get_stranger_info 拿到空壳时兜底用。 */
+    fun cachedFriend(uid: String?): Friend? = if (uid.isNullOrEmpty()) null else buddyRich[uid]
 
     fun onBuddyListChange(list: ArrayList<*>?, expectedEpoch: Long? = null) {
         if (list == null) return
