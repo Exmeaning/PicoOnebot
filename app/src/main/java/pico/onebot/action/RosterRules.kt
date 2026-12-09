@@ -41,4 +41,56 @@ internal object RosterRules {
         }
         return 0L
     }
+
+    /**
+     * 一次 `onGroupListUpdate` 推送能不能当"全量群列表"看(GroupListUpdateType:
+     * REFRESHALL / GETALL / MODIFIED / REMOVE / NOTHINGCHANGE)。
+     * NOTHINGCHANGE 的意思是"和本地一样",本地快照为空(刚 reset)时它什么也说明不了,不能算全量。
+     */
+    fun isFullGroupListPush(updateType: String, snapshotNonEmpty: Boolean): Boolean = when (updateType.uppercase()) {
+        "GETALL", "REFRESHALL" -> true
+        "NOTHINGCHANGE" -> snapshotNonEmpty
+        else -> false
+    }
+}
+
+/**
+ * 自动强刷群成员(`getAllMemberList(forceFetch=true)`)的节流。
+ *
+ * 不带 no_cache 的调用判定"残缺"后会自己强刷一次,但这个判定可能**持续成立**:
+ * 群列表快照的人数偏大(退群后没更新)、强刷后内核仍只给一页(大群常见)、
+ * 或者反复查一个已经退群的 uin。不节流的话每次调用都发一次全量请求,耗时翻倍,
+ * 对手表账号还是风控风险。所以:
+ * - 同一个群强刷过后 [cooldownMs] 内不再自动强刷(显式 no_cache=true 不受限,那是调用方自己要的);
+ * - 强刷成功但人数仍少于当时的已知人数,记下这个"已知人数",之后已知人数没变就不再拿它比较
+ *   (本地库已经是内核能给的全部了),已知人数变了才重新比较。
+ */
+internal class ForceFetchThrottle(
+    private val cooldownMs: Long = 10 * 60 * 1000L,
+    private val clock: () -> Long = System::currentTimeMillis
+) {
+    private val lastForceAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    private val saturatedAt = java.util.concurrent.ConcurrentHashMap<Long, Int>()
+
+    /** 冷却期内返回 false。 */
+    fun mayAutoForce(group: Long): Boolean {
+        val t = lastForceAt[group] ?: return true
+        return clock() - t >= cooldownMs
+    }
+
+    fun markForced(group: Long) {
+        lastForceAt[group] = clock()
+    }
+
+    /** 强刷成功后人数仍不够 [expected],说明内核就只能给这么多,记下来别再拿 [expected] 比。 */
+    fun markSaturated(group: Long, expected: Int) {
+        if (expected > 0) saturatedAt[group] = expected
+    }
+
+    fun isSaturated(group: Long, expected: Int): Boolean = expected > 0 && saturatedAt[group] == expected
+
+    fun clear() {
+        lastForceAt.clear()
+        saturatedAt.clear()
+    }
 }

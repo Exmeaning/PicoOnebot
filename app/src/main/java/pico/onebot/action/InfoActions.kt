@@ -207,25 +207,36 @@ object InfoActions {
         // 免得白白强刷一次再报一个让人误以为是内核故障的 1500
         if (!noCache && ContactStore.knownNotInGroupList(code)) return notInGroupList(code)
 
+        val throttle = ContactStore.memberForceThrottle
+        if (noCache) throttle.markForced(code)
         val first = fetchAllMembers(svc, code, noCache) ?: return Ob.failed(Ob.RC_TIMEOUT, "拉取群成员超时")
         var res = first
-        val expected = ContactStore.knownMemberCount(code)
+        val known = ContactStore.knownMemberCount(code)
+        // 强刷过仍不够这个人数的群,本地库已经是内核能给的全部,不再拿快照人数比(见 ForceFetchThrottle)
+        val expected = if (throttle.isSaturated(code, known)) 0 else known
         val firstGot = first.payload?.infos?.size ?: 0
         if (!noCache && RosterRules.shouldForceRefetchMembers(first.code, firstGot, expected)) {
-            // 本地成员库只是平时零散喂进去的,不强制拉经常是 code=4 或寥寥几人(见 RosterRules)。
-            // 强制拉一次之后内核会把整群落库,后面不带 no_cache 的调用也就是完整的了。
-            PicoLog.i("group $code member list incomplete (code=" + first.code + " got=$firstGot expected=$expected), force fetch")
-            val forced = fetchAllMembers(svc, code, true)
-            val forcedOk = forced != null && forced.code == 0 && forced.payload != null
-            if (forcedOk && (first.code != 0 || first.payload == null ||
-                    (forced!!.payload!!.infos?.size ?: 0) >= firstGot)
-            ) {
-                res = forced!!
-            } else if (first.code != 0) {
-                // 两次都没拿到:强刷超时就报超时,否则报强刷那次的错误(更接近服务端真实状态)
-                res = forced ?: return Ob.failed(Ob.RC_TIMEOUT, "拉取群成员超时")
+            if (!throttle.mayAutoForce(code)) {
+                // 冷却期内不再自动强刷:判定可能持续成立(快照人数偏大、内核只给一页),
+                // 每次都全量拉会翻倍耗时,对手表账号还是风控风险。要强刷请显式带 no_cache=true。
+                PicoLog.w("group $code member list incomplete (code=" + first.code + " got=$firstGot expected=$expected), force fetch in cooldown, skip")
+            } else {
+                // 本地成员库只是平时零散喂进去的,不强制拉经常是 code=4 或寥寥几人(见 RosterRules)。
+                // 强制拉一次之后内核会把整群落库,后面不带 no_cache 的调用也就是完整的了。
+                PicoLog.i("group $code member list incomplete (code=" + first.code + " got=$firstGot expected=$expected), force fetch")
+                throttle.markForced(code)
+                val forced = fetchAllMembers(svc, code, true)
+                val forcedOk = forced != null && forced.code == 0 && forced.payload != null
+                if (forcedOk && (first.code != 0 || first.payload == null ||
+                        (forced!!.payload!!.infos?.size ?: 0) >= firstGot)
+                ) {
+                    res = forced!!
+                } else if (first.code != 0) {
+                    // 两次都没拿到:强刷超时就报超时,否则报强刷那次的错误(更接近服务端真实状态)
+                    res = forced ?: return Ob.failed(Ob.RC_TIMEOUT, "拉取群成员超时")
+                }
+                // 第一次 code=0 但人少、强刷又失败:退回第一次的结果,残缺总比报错强,日志里会说明
             }
-            // 第一次 code=0 但人少、强刷又失败:退回第一次的结果,残缺总比报错强,日志里会说明
         }
         if (res.code != 0) {
             if (ContactStore.knownNotInGroupList(code)) return notInGroupList(code)
@@ -239,8 +250,12 @@ object InfoActions {
         // finish=false 说明内核只给了一页。手表账号的群通常不大,真遇到再接分页接口,
         // 但**必须说出来**,否则上游会拿着残缺名单当全量用。
         if (!result.finish) PicoLog.w("group $code member list not finish, got=" + arr.length())
-        if (RosterRules.shouldForceRefetchMembers(0, arr.length(), expected)) {
-            PicoLog.w("group $code member list still short, got=" + arr.length() + " expected=$expected")
+        // 只有这份名单本身来自强刷时才能判定满载;没强刷(没必要/冷却期)或强刷失败退回本地结果都不算
+        val fromForce = noCache || res !== first
+        if (fromForce && RosterRules.shouldForceRefetchMembers(0, arr.length(), expected)) {
+            // 强刷成功仍不够:记成满载,之后已知人数不变就不再触发自动强刷
+            throttle.markSaturated(code, known)
+            PicoLog.w("group $code member list still short after force, got=" + arr.length() + " expected=$expected")
         }
         return Ob.ok(arr)
     }
@@ -303,10 +318,21 @@ object InfoActions {
      * 先吃内核本地库,找不到再强制拉一次 —— 本地库常常只有零散几个人(见 get_group_member_list)。
      */
     private fun memberInfoByList(svc: IKernelGroupService, code: Long, uin: Long, noCache: Boolean): JSONObject {
-        if (ContactStore.knownNotInGroupList(code)) return notInGroupList(code)
+        // 和 get_group_member_list / get_group_info 一致:no_cache=true 表示"别信快照、直接问内核"
+        // (比如刚进的群列表还没跟上),不能再被快照拦下
+        if (!noCache && ContactStore.knownNotInGroupList(code)) return notInGroupList(code)
+        val throttle = ContactStore.memberForceThrottle
         var timedOut = false
         var lastErr: KernelResult<GroupMemberListResult>? = null
         for (force in if (noCache) listOf(true) else listOf(false, true)) {
+            if (force) {
+                // 反复查一个已退群的 uin 会每次都走到这里;冷却期内不再自动强刷(显式 no_cache=true 除外)
+                if (!noCache && !throttle.mayAutoForce(code)) {
+                    PicoLog.w("group $code member $uin not found locally, force fetch in cooldown, skip")
+                    break
+                }
+                throttle.markForced(code)
+            }
             val res = fetchAllMembers(svc, code, force)
             if (res == null) {
                 // 超时就别再强刷一次叠出第二个 kernelTimeoutMs,动作线程池是共享的

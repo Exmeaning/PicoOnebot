@@ -11,6 +11,8 @@ import com.tencent.qqnt.kernel.nativeinterface.IKernelBuddyService
 import com.tencent.qqnt.kernel.nativeinterface.IOperateCallback
 import com.tencent.qqnt.kernel.nativeinterface.MemberInfo
 import org.json.JSONObject
+import pico.onebot.action.ForceFetchThrottle
+import pico.onebot.action.RosterRules
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
 import pico.onebot.core.Promise
@@ -49,6 +51,19 @@ object ContactStore {
         private set
 
     /**
+     * 是否收到过**全量**群列表(GETALL / REFRESHALL,或快照非空时的 NOTHINGCHANGE)。
+     * [groupListLoaded] 收到任何一次推送就置位,包括只带一个群的 MODIFIED / REMOVE 增量;
+     * 如果换号/重登后增量先于全量到达,快照里只有部分群。"不在本账号的群列表里"这种
+     * 斩钉截铁的结论只能建立在全量快照上,否则真实存在的群会被直接回 10001。
+     */
+    @Volatile
+    var fullGroupListLoaded = false
+        private set
+
+    /** 群成员自动强刷的节流状态。放在这里是为了跟着 [reset] 一起清 —— 换号后旧账号的冷却/满载标记没有意义。 */
+    internal val memberForceThrottle = ForceFetchThrottle()
+
+    /**
      * 清空所有名册缓存。**换号 / 被踢下线时必须调用**:
      * 这些表是"当前登录账号的视角",留着上一个人的数据会让
      * `get_group_list` / `get_friend_list` / `get_group_info` 串号返回错误内容,
@@ -61,7 +76,9 @@ object ContactStore {
             groupDetails.clear()
             buddyRich.clear()
             groupListLoaded = false
+            fullGroupListLoaded = false
         }
+        memberForceThrottle.clear()
         val allGroup: List<Promise<Boolean>>
         val allDetail: List<Promise<Boolean>>
         synchronized(waiterLock) {
@@ -79,7 +96,8 @@ object ContactStore {
 
     fun onGroupListUpdate(updateType: Any?, list: ArrayList<*>?, expectedEpoch: Long? = null) {
         if (list == null) return
-        val remove = updateType?.toString().equals("REMOVE", true)
+        val typeName = updateType?.toString() ?: ""
+        val remove = typeName.equals("REMOVE", true)
         var n = 0
         synchronized(mutationLock) {
             if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
@@ -89,6 +107,7 @@ object ContactStore {
                 if (remove) groups.remove(info.groupCode) else groups[info.groupCode] = info
             }
             groupListLoaded = true
+            if (RosterRules.isFullGroupListPush(typeName, groups.isNotEmpty())) fullGroupListLoaded = true
         }
         PicoLog.d("group list update type=" + updateType + " n=" + n + " total=" + groups.size)
         drainGroupWaiters(true)
@@ -139,10 +158,10 @@ object ContactStore {
     fun cachedGroupDetail(code: Long): GroupDetailInfo? = groupDetails[code]
 
     /**
-     * 群列表已加载过、且快照里确实没有这个群 —— 可以直接判定"不是本账号的群",不必再去等内核。
-     * 列表还没加载过时返回 false(不知道),调用方照常走内核。
+     * 收到过全量群列表、且快照里确实没有这个群 —— 可以直接判定"不是本账号的群",不必再去等内核。
+     * 只收到过增量推送或还没加载过时返回 false(不知道),调用方照常走内核。
      */
-    fun knownNotInGroupList(code: Long): Boolean = groupListLoaded && !groups.containsKey(code)
+    fun knownNotInGroupList(code: Long): Boolean = fullGroupListLoaded && !groups.containsKey(code)
 
     /** 已知群人数:群列表快照优先,没有再看群详情快照;都不知道返回 0。只读缓存。 */
     fun knownMemberCount(code: Long): Int {
@@ -344,6 +363,7 @@ object ContactStore {
         .put("groups", groups.size)
         .put("group_details", groupDetails.size)
         .put("group_list_loaded", groupListLoaded)
+        .put("full_group_list_loaded", fullGroupListLoaded)
         .put("buddy_rich", buddyRich.size)
 
     /** 面板用的轻量计数,读缓存 size,不触发内核拉取。 */

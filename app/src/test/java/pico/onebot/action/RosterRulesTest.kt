@@ -47,4 +47,47 @@ class RosterRulesTest {
         assertEquals(7L, RosterRules.firstPositive({ throw IllegalStateException() }, { -1L }, { 7L }))
         assertEquals(0L, RosterRules.firstPositive({ 0L }, { 0L }))
     }
+
+    @Test
+    fun onlyFullPushesCountAsFullGroupList() {
+        assertTrue(RosterRules.isFullGroupListPush("GETALL", false))
+        assertTrue(RosterRules.isFullGroupListPush("REFRESHALL", true))
+        // 增量推送只带个别群,不能据此判定"不在群列表里"
+        assertFalse(RosterRules.isFullGroupListPush("MODIFIED", true))
+        assertFalse(RosterRules.isFullGroupListPush("REMOVE", true))
+        assertFalse(RosterRules.isFullGroupListPush("", true))
+        // NOTHINGCHANGE 只在本地已有快照时才说明快照完整
+        assertTrue(RosterRules.isFullGroupListPush("NOTHINGCHANGE", true))
+        assertFalse(RosterRules.isFullGroupListPush("NOTHINGCHANGE", false))
+    }
+
+    @Test
+    fun throttleCooldown() {
+        var now = 1_000_000L
+        val t = ForceFetchThrottle(cooldownMs = 600_000L, clock = { now })
+        assertTrue(t.mayAutoForce(1L))
+        t.markForced(1L)
+        assertFalse(t.mayAutoForce(1L))
+        assertTrue(t.mayAutoForce(2L))
+        now += 599_999L
+        assertFalse(t.mayAutoForce(1L))
+        now += 1L
+        assertTrue(t.mayAutoForce(1L))
+        t.markForced(1L)
+        t.clear()
+        assertTrue(t.mayAutoForce(1L))
+    }
+
+    @Test
+    fun throttleSaturationTiedToKnownCount() {
+        val t = ForceFetchThrottle()
+        assertFalse(t.isSaturated(1L, 100))
+        t.markSaturated(1L, 100)
+        assertTrue(t.isSaturated(1L, 100))
+        // 已知人数变了(快照更新),重新比较
+        assertFalse(t.isSaturated(1L, 120))
+        // 不知道人数时不记、也不算
+        t.markSaturated(2L, 0)
+        assertFalse(t.isSaturated(2L, 0))
+    }
 }
