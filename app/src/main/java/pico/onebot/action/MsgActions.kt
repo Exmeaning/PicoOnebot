@@ -32,6 +32,9 @@ object MsgActions {
     private const val CHAT_PRIVATE = 1
     private const val CHAT_GROUP = 2
 
+    /** 发送后等服务端确认 seq 的上限。sendMsg 回执通常在服务端确认之后才回,多数情况下不用真等。 */
+    private const val CONFIRM_WAIT_MS = 300L
+
     private data class OpResult(val code: Int, val msg: String)
     private data class MsgListResult(val code: Int, val msg: String, val records: ArrayList<MsgRecord>?)
 
@@ -141,6 +144,7 @@ object MsgActions {
         val recordPromise = SendTracker.expect(msgId)
         val result = Promise<OpResult>()
         val record: MsgRecord?
+        val entry: MsgIdStore.Entry
         try {
             try {
                 msgService.sendMsg(
@@ -179,18 +183,46 @@ object MsgActions {
                     "内核受理后投递失败 code=" + failure.code + " " + failure.msg
                 )
             }
+            // onAddSendMsg 那条记录的 msgSeq 是占位值(服务端还没分配,连发几条会共用同一个),
+            // 真 seq 随 sendStatus=成功 的更新回来。等一小会儿就用真值;等不到也不拖慢发送,
+            // 之后的确认更新由 MsgPipeline 补写进 MsgIdStore。
+            val confirmedRec = if (record != null && record.sendStatus == SendTracker.SEND_STATUS_OK && record.msgSeq != 0L) {
+                record
+            } else {
+                SendTracker.awaitConfirmed(msgId, CONFIRM_WAIT_MS)
+            }
+            // 等确认期间服务端拒收的话,onSendError 会以 null 提前放行确认等待 —— 这里不再结一次账,
+            // 就会对一条投递失败的消息回 ok(失败记录只能等 TTL 过期)。
+            if (confirmedRec == null) {
+                SendTracker.takeFailure(msgId)?.let { late ->
+                    return Ob.failed(
+                        Ob.RC_KERNEL_ERROR,
+                        "内核受理后投递失败 code=" + late.code + " " + late.msg
+                    )
+                }
+            }
+            val seqRec = confirmedRec ?: record
+            // 登记必须在 forget 之前:确认更新若恰好在"读确认"和登记之间到达,SendTracker 这边漏了,
+            // 但管道线程处理它一定在登记之后,updateSeq 能找到条目;反过来下面的二次检查兜住更早到的。
+            entry = MsgIdStore.assign(
+                msgId,
+                seqRec?.msgSeq ?: 0L,
+                chatType,
+                contact.peerUid ?: "",
+                KernelGate.selfUin(),
+                seqRec?.msgTime ?: (System.currentTimeMillis() / 1000),
+                seqUnconfirmed = confirmedRec == null
+            )
+            if (confirmedRec != null) {
+                MsgIdStore.updateSeq(msgId, confirmedRec.msgSeq)
+            } else {
+                SendTracker.awaitConfirmed(msgId, 0L)?.let { MsgIdStore.updateSeq(msgId, it.msgSeq) }
+            }
         } finally {
             SendTracker.forget(msgId)
         }
-        val entry = MsgIdStore.assign(
-            msgId,
-            record?.msgSeq ?: 0L,
-            chatType,
-            contact.peerUid ?: "",
-            KernelGate.selfUin(),
-            record?.msgTime ?: (System.currentTimeMillis() / 1000)
-        )
-        PicoLog.i("sent msgId=$msgId message_id=" + entry.messageId + " seq=" + (record?.msgSeq ?: -1))
+        val finalEntry = MsgIdStore.byMsgId(msgId) ?: entry
+        PicoLog.i("sent msgId=$msgId message_id=" + entry.messageId + " seq=" + finalEntry.msgSeq)
         pico.onebot.core.Counters.onSent()
         return Ob.ok(JSONObject().put("message_id", entry.messageId).put("msg_id", msgId.toString()))
     }
@@ -231,9 +263,12 @@ object MsgActions {
         if (!KernelGate.ready) return Ob.notReady("get_forward_msg")
         val msgService = KernelGate.msgService() ?: return Ob.notReady("get_forward_msg(msgService)")
 
+        // chatType/peerUid/rootMsgId 是根消息(真实会话里那条)的;parentMsgId 是承载这个转发元素的记录。
+        // 顶层转发两者相同;嵌套转发的内层记录在真实会话里查不到,必须带根消息去拉(见 ForwardStore)。
         val chatType: Int
         val peerUid: String
         val msgId: Long
+        val parentMsgId: Long
         val resId = MsgCodec.optNonNullString(p, "id").trim()
             .ifEmpty { MsgCodec.optNonNullString(p, "res_id").trim() }
         val hasMessageId = !p.isNull("message_id") && MsgCodec.optNonNullString(p, "message_id").trim().isNotEmpty()
@@ -243,12 +278,14 @@ object MsgActions {
             chatType = entry.chatType
             peerUid = entry.peerUid
             msgId = entry.msgId
+            parentMsgId = entry.msgId
         } else if (resId.isNotEmpty()) {
             val ref = ForwardStore.locate(resId)
                 ?: return Ob.failed(Ob.RC_BAD_PARAM, "该 resId 未被本实例见过,请改用 message_id")
             chatType = ref.chatType
             peerUid = ref.peerUid
-            msgId = ref.msgId
+            msgId = ref.rootMsgId
+            parentMsgId = ref.parentMsgId
         } else {
             return Ob.failed(Ob.RC_BAD_PARAM, "需要 id(转发 resId)或 message_id")
         }
@@ -256,7 +293,7 @@ object MsgActions {
         val promise = Promise<MsgListResult>()
         try {
             msgService.getMultiMsg(
-                Contact(chatType, peerUid, ""), msgId, msgId,
+                Contact(chatType, peerUid, ""), msgId, parentMsgId,
                 IGetMultiMsgCallback { code, msg, records ->
                     promise.resolve(MsgListResult(code, msg ?: "", records))
                 }
@@ -273,6 +310,8 @@ object MsgActions {
 
         val records = r.records ?: ArrayList()
         val nodes = JSONArray()
+        // 内层记录里再出现的转发,登记时继承本次的根消息,父消息则是承载它的那条内层记录
+        val root = ForwardStore.Root(chatType, peerUid, msgId)
         for (rec in records) {
             // 内层记录的会话字段经常是空的 —— 直接拿它去 downloadRichMedia 就定位不到,
             // 转发里的图片于是永远只能看见文件名。补成承载它的那个会话再往下走。
@@ -290,18 +329,25 @@ object MsgActions {
                         .put("user_id", uin)
                         .put("nickname", nick)
                         .put("time", rec.msgTime)
-                        .put("content", MsgCodec.formatted(MsgCodec.toSegments(rec.elements, rec, inForward = true)))
+                        .put(
+                            "content",
+                            ForwardStore.withRoot(root) {
+                                MsgCodec.formatted(MsgCodec.toSegments(rec.elements, rec, inForward = true))
+                            }
+                        )
                 )
             )
         }
         PicoLog.d(
-            "get_forward_msg msgId=" + msgId + " nodes=" + nodes.length() +
+            "get_forward_msg msgId=" + msgId + " parent=" + parentMsgId + " nodes=" + nodes.length() +
                 " inner=" + records.joinToString(",") { r ->
                     r.msgId.toString() + "/" + (r.elements?.size ?: 0) +
                         "/" + (r.elements?.firstOrNull()?.elementType ?: -1)
                 }.take(160)
         )
-        return Ob.ok(JSONObject().put("message", nodes))
+        // OneBot 11 文档用 message,但 go-cqhttp/NapCat/LLOneBot/Lagrange 及 AstrBot 等读的是 messages。
+        // 两个键指向同一个数组,哪边都认得。
+        return Ob.ok(JSONObject().put("message", nodes).put("messages", nodes))
     }
 
     private fun getMsg(p: JSONObject): JSONObject {
@@ -330,6 +376,10 @@ object MsgActions {
         }
         val rec = res.records?.firstOrNull()
             ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "内核没有返回该消息")
+        // 从库里取回的记录带的是确认后的真 seq;顺手纠正发送时登记的占位值(见 MsgIdStore.updateSeq)
+        if (rec.sendStatus == SendTracker.SEND_STATUS_OK && rec.msgSeq != 0L && rec.msgId == entry.msgId) {
+            MsgIdStore.updateSeq(rec.msgId, rec.msgSeq)
+        }
         val body = MsgCodec.toMessageBody(rec)
             ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "该消息无法解码为 OneBot 格式")
         return Ob.ok(body)
