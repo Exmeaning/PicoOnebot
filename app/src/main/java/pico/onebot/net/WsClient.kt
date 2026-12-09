@@ -40,6 +40,10 @@ class WsClient(
         private const val MAX_HANDSHAKE_HEADERS = 64
         private const val MAX_HANDSHAKE_HEADER_BYTES = 32 * 1024
         private const val STABLE_CONN_MS = 5_000L
+        /** 未登录时等待登录的轮询上限;状态机变化会提前唤醒,这只是兜底(AppRuntime 登录不一定伴随状态迁移)。 */
+        private const val LOGIN_POLL_MS = 1_000L
+        /** 因 self_id 变化被回收后,至少隔这么久再重连,登录状态抖动时不至于形成重连风暴。 */
+        private const val SELF_ID_RECYCLE_MIN_GAP_MS = 1_000L
         private val rng = SecureRandom()
 
         private fun hasCrLf(s: String): Boolean = s.indexOf('\r') >= 0 || s.indexOf('\n') >= 0
@@ -109,17 +113,28 @@ class WsClient(
 
     private var worker: Thread? = null
 
+    /** 等待登录时的唤醒信号:状态机一变就 notify,省得干等满一个轮询周期。 */
+    private val loginSignal = Object()
+
+    private var unsubscribeState: (() -> Unit)? = null
+
     @Synchronized
     fun start() {
         if (running) return
         transportEpoch = Transport.currentEpoch()
         running = true
+        unsubscribeState = KernelGate.addStateListener {
+            synchronized(loginSignal) { loginSignal.notifyAll() }
+        }
         worker = Thread({ loop() }, "pico-rws").apply { isDaemon = true; start() }
     }
 
     @Synchronized
     fun stop() {
         running = false
+        unsubscribeState?.invoke()
+        unsubscribeState = null
+        synchronized(loginSignal) { loginSignal.notifyAll() }
         connectedAt = 0
         conn?.close()
         try {
@@ -136,10 +151,13 @@ class WsClient(
         val maxBackoff = Config.long("reverse_reconnect_max_ms", 60000).coerceAtLeast(minBackoff)
         val redactedUrl = safeUrl(url)
         while (running) {
+            // 未登录时 self_id 只能是 0:握手带 X-Self-ID: 0 会让 NoneBot 建出 Bot "0"、
+            // AstrBot/aiocqhttp 按真实 QQ 号找不到连接,而且登录后也不会纠正。所以先等登录。
+            val selfId = awaitLogin() ?: return
             var establishedAtNanos: Long? = null
             var failed = false
             try {
-                establishedAtNanos = connectOnce(redactedUrl)
+                establishedAtNanos = connectOnce(redactedUrl, selfId)
             } catch (t: Throwable) {
                 failed = true
                 if (running) PicoLog.w("reverse ws $redactedUrl failed: " + sanitizeError(t, url, redactedUrl))
@@ -156,7 +174,7 @@ class WsClient(
             } else {
                 0L
             }
-            val sleepMs = if (!failed && lastedMs >= STABLE_CONN_MS) {
+            var sleepMs = if (!failed && lastedMs >= STABLE_CONN_MS) {
                 backoff = minBackoff
                 200L
             } else {
@@ -166,6 +184,11 @@ class WsClient(
                 val jitter = if (jitterBound > 0) rng.nextInt(jitterBound + 1).toLong() else 0L
                 cur + jitter
             }
+            // 连接是因为账号变了被 Transport 回收的(或断开时账号已变):别 200ms 就扑上去,留个最小间隔
+            val nowSelf = KernelGate.selfUin()
+            if (establishedAtNanos != null && nowSelf > 0L && nowSelf != selfId) {
+                sleepMs = maxOf(sleepMs, SELF_ID_RECYCLE_MIN_GAP_MS)
+            }
             try {
                 Thread.sleep(sleepMs)
             } catch (_: InterruptedException) {
@@ -174,7 +197,34 @@ class WsClient(
         }
     }
 
-    private fun connectOnce(redactedUrl: String): Long? {
+    /**
+     * 阻塞到拿到非 0 的 self_id(已登录)为止;被 [stop] 打断返回 null。
+     * 不忙等:wait 在 [loginSignal] 上,状态机变化或 [stop] 会唤醒,另有 [LOGIN_POLL_MS] 兜底轮询。
+     */
+    private fun awaitLogin(): Long? {
+        var logged = false
+        while (running) {
+            val uin = KernelGate.selfUin()
+            if (uin > 0L) {
+                if (logged) PicoLog.i("reverse ws ${safeUrl(url)}: logged in as $uin, connecting")
+                return uin
+            }
+            if (!logged) {
+                PicoLog.i("reverse ws ${safeUrl(url)}: waiting for QQ login before connecting")
+                logged = true
+            }
+            try {
+                synchronized(loginSignal) {
+                    if (running) loginSignal.wait(LOGIN_POLL_MS)
+                }
+            } catch (_: InterruptedException) {
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun connectOnce(redactedUrl: String, selfId: Long): Long? {
         val uri = URI(url)
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
         val secure = when (scheme) {
@@ -250,7 +300,7 @@ class WsClient(
             .append("Sec-WebSocket-Version: 13\r\n")
             .append("User-Agent: PicoOnebot/").append(pico.onebot.PicoBoot.VERSION).append("\r\n")
             .append("X-Client-Role: Universal\r\n")
-            .append("X-Self-ID: ").append(KernelGate.selfUin()).append("\r\n")
+            .append("X-Self-ID: ").append(selfId).append("\r\n")
             .apply {
                 if (accessToken.isNotEmpty()) {
                     append("Authorization: Bearer ").append(accessToken).append("\r\n")
@@ -319,7 +369,8 @@ class WsClient(
         var added = false
         try {
             if (!running) return establishedAtNanos
-            if (!Transport.add(c, transportEpoch)) return establishedAtNanos
+            // 把握手时用的 self_id 交给 Transport 记账:之后登录完成/切号导致 self_id 变化时由它回收这条连接
+            if (!Transport.add(c, transportEpoch, selfId)) return establishedAtNanos
             added = true
             c.loop { text -> server.onActionText(c, text) }
         } finally {

@@ -3,6 +3,7 @@ package pico.onebot.net
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
 import pico.onebot.event.MetaEvents
+import pico.onebot.kernel.KernelGate
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -32,6 +33,16 @@ object Transport {
     private var replaySeq: Long = 0L
     private var epoch: Long = 0L
 
+    /**
+     * 每条连接建立时对外宣称的 self_id(反向 WS 是握手头 X-Self-ID,正向 WS 是 lifecycle.connect 里的)。
+     * 上游框架(NoneBot/aiocqhttp)只在连接建立时认一次 self_id,之后不会改;所以账号一变,
+     * 只能把用旧 self_id 建起来的连接关掉让它重连。按对象身份记,WsConn 没重写 equals。
+     */
+    private val boundSelfId = java.util.IdentityHashMap<WsConn, Long>()
+
+    @Volatile
+    private var selfIdWatchInstalled = false
+
     fun currentEpoch(): Long = synchronized(lock) { epoch }
 
     fun add(c: WsConn) {
@@ -42,11 +53,33 @@ object Transport {
      * 登记一条新的 OneBot WebSocket 连接。
      * 若连接已关闭或热重载代际已过期,拒绝登记并确保返回 false。
      */
-    fun add(c: WsConn, expectedEpoch: Long): Boolean {
+    fun add(c: WsConn, expectedEpoch: Long): Boolean = add(c, expectedEpoch, -1L)
+
+    /**
+     * @param announcedSelfId 这条连接握手时已经对外宣称的 self_id(反向 WS 的 X-Self-ID);
+     *   传负数表示没有握手头,以登记时的当前账号为准(正向 WS,lifecycle.connect 也是按它发的)。
+     */
+    fun add(c: WsConn, expectedEpoch: Long, announcedSelfId: Long): Boolean {
+        // 在拿 Transport 锁之前读 self_id:selfUin() 可能要拿 KernelGate 的锁,别嵌套持锁
+        val selfId = if (announcedSelfId >= 0L) announcedSelfId else KernelGate.selfUin()
+        val ok = addLocked(c, expectedEpoch, selfId)
+        if (ok) {
+            // 握手到登记之间账号可能已经变了(状态回调在登记前就跑完了,不会再来),这里补查一次
+            val cur = KernelGate.selfUin()
+            if (isSelfIdStale(selfId, cur) && c.wantsEvents) {
+                PicoLog.i("ws ${c.tag} announced self_id=$selfId but current is $cur; closing for reconnect")
+                c.closeAsync(CLOSE_SELF_ID_CHANGED)
+            }
+        }
+        return ok
+    }
+
+    private fun addLocked(c: WsConn, expectedEpoch: Long, selfId: Long): Boolean {
         synchronized(lock) {
             if (c.closed) return false
             if (expectedEpoch >= 0L && expectedEpoch != epoch) return false
             conns.add(c)
+            boundSelfId[c] = selfId
             PicoLog.i("ws connected: " + c.tag + " role=" + c.role + " total=" + conns.size)
             if (c.wantsEvents && Config.enabled && !c.closed) {
                 // OneBot v11: 每条新 WS 连接建立后推送一次 lifecycle.connect。
@@ -62,10 +95,57 @@ object Transport {
 
     fun remove(c: WsConn) {
         synchronized(lock) {
+            boundSelfId.remove(c)
             if (conns.remove(c)) {
                 PicoLog.i("ws closed: " + c.tag + " total=" + conns.size)
             }
         }
+    }
+
+    /** 1012 Service Restart:提示对端"稍后重连即可",而不是 1000 那种正常结束。 */
+    private const val CLOSE_SELF_ID_CHANGED = 1012
+
+    /**
+     * 连接宣称的 self_id 是否已过时:只有当前确实登录着(cur > 0)且与宣称值不同才算。
+     * 掉线/登出期间 cur 为 0 不触发 —— 同号重新登录时连接可以原样保留,避免无谓重连。
+     */
+    internal fun isSelfIdStale(announced: Long, current: Long): Boolean =
+        current > 0L && announced != current
+
+    /**
+     * 在启动时挂到 KernelGate 状态机上(只挂一次):每次状态迁移都检查一遍,
+     * 登录完成(0 -> uin)、切号(A -> B)、session_replaced 后重登都会落到这里。
+     */
+    fun installSelfIdWatch() {
+        synchronized(lock) {
+            if (selfIdWatchInstalled) return
+            selfIdWatchInstalled = true
+        }
+        KernelGate.addStateListener { closeStaleSelfId() }
+    }
+
+    /**
+     * 关闭所有"宣称的 self_id 与当前账号不符"的事件连接,反向 WS 由 WsClient 带新 self_id 重连,
+     * 正向 WS 由客户端自行重连(NoneBot 正向模式按首个事件的 self_id 建 Bot,不关连接就永远是旧 Bot)。
+     * 纯 `/api` 连接不收事件、也没有 lifecycle,不动它。
+     * 每条连接只会被关一次,重连后登记的就是新 self_id,账号不再变就不会再触发,不会形成风暴。
+     */
+    fun closeStaleSelfId(): Int {
+        val cur = KernelGate.selfUin()
+        if (cur <= 0L) return 0
+        val stale = ArrayList<Pair<WsConn, Long>>()
+        synchronized(lock) {
+            for (c in conns) {
+                if (c.closed || !c.wantsEvents) continue
+                val announced = boundSelfId[c] ?: continue
+                if (isSelfIdStale(announced, cur)) stale.add(c to announced)
+            }
+        }
+        for ((c, announced) in stale) {
+            PicoLog.i("ws ${c.tag}: self_id changed $announced -> $cur, closing for reconnect")
+            c.closeAsync(CLOSE_SELF_ID_CHANGED)
+        }
+        return stale.size
     }
 
     fun broadcast(text: String) {
@@ -83,6 +163,7 @@ object Transport {
             var delivered = false
             for (c in conns) {
                 if (c.closed) {
+                    boundSelfId.remove(c)
                     if (conns.remove(c)) {
                         PicoLog.i("ws closed: " + c.tag + " total=" + conns.size)
                     }
@@ -255,6 +336,7 @@ object Transport {
             epoch++
             snapshot = ArrayList(conns)
             conns.clear()
+            boundSelfId.clear()
             if (!Config.enabled) {
                 replayBuffer.clear()
                 lastReplayedSeqByTag.clear()
