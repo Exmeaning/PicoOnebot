@@ -150,6 +150,7 @@ object PicoBoot {
         pico.onebot.action.MediaActions.register()
         pico.onebot.action.ForwardActions.register()
         pico.onebot.action.InfoActions.register()
+        pico.onebot.action.ExtraActions.register()
         PicoLog.i("actions registered: " + pico.onebot.action.ActionRouter.names().size)
 
         for (warning in Config.validateNetwork()) {

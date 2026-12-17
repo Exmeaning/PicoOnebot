@@ -2,6 +2,7 @@ package pico.onebot.kernel
 
 import com.tencent.qqnt.kernel.nativeinterface.MsgRecord
 import org.json.JSONObject
+import pico.onebot.action.MediaUrlResolver
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
 import pico.onebot.event.EventBus
@@ -264,6 +265,19 @@ object MsgPipeline {
             val peer = rec.peerUid ?: ""
             MsgWatchdog.onInboundMessage(rec.chatType, peer, rec.msgSeq)
             ReadReporter.onInboundMessage(rec.chatType, peer)
+        }
+        // 自己刚发出去的图片，实时事件里的 url 可能暂时不可用；收到的消息缺 url 时也补一次。
+        // 历史翻页走 ExtraActions 里的同一解析逻辑，避免“刚发出图片加载失败，切会话再切回来才正常”。
+        val mediaBudget = MediaUrlResolver.Budget(9)
+        try {
+            val filled = if (isSelf) {
+                MediaUrlResolver.fillMessage(event, mediaBudget)
+            } else {
+                MediaUrlResolver.fillMessage(event, mediaBudget, onlyMissing = true)
+            }
+            if (filled > 0) PicoLog.d("live image urls filled: $filled self=$isSelf")
+        } catch (t: Throwable) {
+            PicoLog.w("live image url fill failed: " + t.message)
         }
         EventBus.post(event)
     }

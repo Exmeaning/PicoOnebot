@@ -63,6 +63,8 @@ object MsgActions {
         ActionRouter.register("get_msg") { p -> getMsg(p) }
         ActionRouter.register("get_forward_msg") { p -> getForwardMsg(p) }
         ActionRouter.register("mark_msg_as_read") { p -> markMsgAsRead(p) }
+        ActionRouter.register("mark_group_msg_as_read") { p -> markMsgAsRead(p) }
+        ActionRouter.register("mark_private_msg_as_read") { p -> markMsgAsRead(p) }
     }
 
     private fun optLongParam(p: JSONObject, key: String): Long {
@@ -439,6 +441,9 @@ object MsgActions {
         }
         val body = MsgCodec.toMessageBody(rec)
             ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "该消息无法解码为 OneBot 格式")
+        // 刚发出的图片在实时事件里 url 可能尚未落定，get_msg 回填时再经 get_image
+        // 落成本实例的媒体地址，避免客户端加载失败后切走再切回才恢复。
+        MediaUrlResolver.fillMessage(body, MediaUrlResolver.Budget(9))
         return Ob.ok(body)
     }
 
