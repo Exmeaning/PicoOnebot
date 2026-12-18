@@ -75,8 +75,9 @@ object ExtraActions {
         if (p.isNull(key)) "" else p.optString(key, "")
 
     private fun num(p: JSONObject, key: String, defaultValue: Long = 0L): Long {
-        if (p.isNull(key)) return defaultValue
-        return p.optString(key, "").trim().toLongOrNull() ?: p.optLong(key, defaultValue)
+        if (!p.has(key) || p.isNull(key)) return defaultValue
+        // 不能回退到 optLong：它会把 100.7 截成 100，进而把群管理/回应发到错误目标。
+        return JsonParamRules.strictLong(p.opt(key)) ?: defaultValue
     }
 
     private fun groupContact(groupCode: Long): Contact = Contact(CHAT_GROUP, groupCode.toString(), "")
@@ -99,8 +100,9 @@ object ExtraActions {
     private fun history(p: JSONObject, group: Boolean): JSONObject {
         val label = if (group) "get_group_msg_history" else "get_friend_msg_history"
         if (!KernelGate.ready) return Ob.notReady(label)
-        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
         val epoch = KernelGate.currentEpoch()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
         if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
         val count = num(p, "count", 20L).coerceIn(1L, 100L).toInt()
 
@@ -162,7 +164,7 @@ object ExtraActions {
             if (!KernelGate.isEpochCurrent(epoch)) {
                 return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 会话已切换，旧历史结果已丢弃")
             }
-            val body = MsgCodec.toMessageBody(rec) ?: continue
+            val body = MsgCodec.toMessageBody(rec, epoch) ?: continue
             if (!KernelGate.isEpochCurrent(epoch)) {
                 return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 会话已切换，旧历史结果已丢弃")
             }
@@ -207,11 +209,12 @@ object ExtraActions {
 
     private fun groupNotices(p: JSONObject): JSONObject {
         if (!KernelGate.ready) return Ob.notReady("_get_group_notice")
-        val svc = KernelGate.groupService() ?: return Ob.notReady("_get_group_notice(groupService)")
-        val groupId = num(p, "group_id", 0L)
-        if (groupId <= 0L) return bad("group_id 缺失或非法")
         val epoch = KernelGate.currentEpoch()
         if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("_get_group_notice")
+        val svc = KernelGate.groupService() ?: return Ob.notReady("_get_group_notice(groupService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("_get_group_notice")
+        val groupId = num(p, "group_id", 0L)
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
 
         val outcome = ExtraKernelStore.awaitBulletin(groupId, epoch) { fail ->
             try {
@@ -269,12 +272,18 @@ object ExtraActions {
 
     private fun favEmoji(p: JSONObject): JSONObject {
         if (!KernelGate.ready) return Ob.notReady("fetch_custom_face")
+        val epoch = KernelGate.currentEpoch()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("fetch_custom_face")
         val svc = KernelGate.msgService() ?: return Ob.notReady("fetch_custom_face(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("fetch_custom_face")
         val count = num(p, "count", 500L).coerceIn(1L, 1000L).toInt()
         val result = awaitKernel<ArrayList<CustomEmotionData>> { promise ->
             svc.fetchFavEmojiList("", count, true, true, IFetchFavEmojiListCallback { code, msg, list ->
                 promise.resolve(KernelResult(code, msg, list))
             })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "fetch_custom_face: 会话已切换，旧结果已丢弃")
         }
         kernelError("fetch_custom_face", result)?.let { return it }
         val urls = JSONArray()
@@ -368,12 +377,18 @@ object ExtraActions {
 
     private fun recentContacts(p: JSONObject): JSONObject {
         if (!KernelGate.ready) return Ob.notReady("get_recent_contact")
+        val epoch = KernelGate.currentEpoch()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("get_recent_contact")
         val svc = KernelGate.recentContactService() ?: return Ob.notReady("get_recent_contact(recentContactService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("get_recent_contact")
         val limit = num(p, "count", 100L).coerceIn(1L, 500L).toInt()
         val result = awaitKernel<CompleteRecentContactInfo> { promise ->
             svc.getRecentContactListSnapShot(limit, IKernelRecentSnapShotCallback { code, msg, info ->
                 promise.resolve(KernelResult(code, msg, info))
             })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "get_recent_contact: 会话已切换，旧结果已丢弃")
         }
         kernelError("get_recent_contact", result)?.let { return it }
         val info = result?.value ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "getRecentContactListSnapShot 返回空")
@@ -455,11 +470,17 @@ object ExtraActions {
         if (groupId <= 0L || userId <= 0L) return bad("group_id/user_id 缺失或非法")
         val uid = uidForUser(userId)
         if (uid.isEmpty()) return Ob.failed(Ob.RC_NOT_READY, "拿不到 $userId 的 uid")
+        val reject = if (p.has("reject_add_request") && !p.isNull("reject_add_request")) {
+            JsonParamRules.strictBool(p.opt("reject_add_request"))
+                ?: return bad("reject_add_request 必须为布尔值或 true/false")
+        } else {
+            false
+        }
         val members = ArrayList<String>()
         members.add(uid)
         val result = awaitKernel<ArrayList<KickMemberResult>> { promise ->
             svc.kickMember(
-                groupId, members, p.optBoolean("reject_add_request", false),
+                groupId, members, reject,
                 str(p, "reason"),
                 IKickMemberOperateCallback { code, msg, list ->
                     promise.resolve(KernelResult(code, msg, list))
@@ -487,7 +508,13 @@ object ExtraActions {
         val svc = KernelGate.groupService() ?: return Ob.notReady("set_group_leave(groupService)")
         val groupId = num(p, "group_id", 0L)
         if (groupId <= 0L) return bad("group_id 缺失或非法")
-        if (p.optBoolean("is_dismiss", false)) {
+        val dismiss = if (p.has("is_dismiss") && !p.isNull("is_dismiss")) {
+            JsonParamRules.strictBool(p.opt("is_dismiss"))
+                ?: return bad("is_dismiss 必须为布尔值或 true/false")
+        } else {
+            false
+        }
+        if (dismiss) {
             return Ob.failed(Ob.RC_UNSUPPORTED, "set_group_leave: 当前版本不支持解散群(is_dismiss=true)")
         }
         val result = awaitKernel<Unit> { promise ->
@@ -539,7 +566,15 @@ object ExtraActions {
         val emojiId = str(p, "emoji_id").ifEmpty { str(p, "code") }
         if (emojiId.isEmpty()) return bad("emoji_id 缺失或非法")
         val emojiType = num(p, "emoji_type", 1L)
-        val setOrCancel = p.optBoolean("is_add", p.optBoolean("set", true))
+        val setOrCancel = when {
+            p.has("is_add") && !p.isNull("is_add") ->
+                JsonParamRules.strictBool(p.opt("is_add"))
+                    ?: return bad("is_add 必须为布尔值或 true/false")
+            p.has("set") && !p.isNull("set") ->
+                JsonParamRules.strictBool(p.opt("set"))
+                    ?: return bad("set 必须为布尔值或 true/false")
+            else -> true
+        }
         val result = awaitKernel<Unit> { promise ->
             svc.setMsgEmojiLikes(
                 Contact(entry.chatType, entry.peerUid, ""),

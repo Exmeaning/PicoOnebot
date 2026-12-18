@@ -48,7 +48,9 @@ class CoalescingWaiters<K : Any, T : Any> {
         }
         if (startNow) {
             val fail: (Int, String) -> Unit = { code, msg ->
-                complete(key, Outcome.Failed(code, msg))
+                // 只移除本次 start 对应的 waiter。A 超时后 B 可能已建立新 waiter；
+                // A 的迟到失败回调不能把 B 的等待项删掉或把 A 的错误递给 B。
+                completeFor(key, waiter, Outcome.Failed(code, msg))
             }
             try {
                 start(fail)
@@ -66,6 +68,13 @@ class CoalescingWaiters<K : Any, T : Any> {
 
     fun complete(key: K, result: Outcome<T>) {
         val waiter = synchronized(lock) { waiters.remove(key) } ?: return
+        waiter.promise.resolve(result)
+    }
+
+    private fun completeFor(key: K, expected: Waiter<T>, result: Outcome<T>) {
+        val waiter = synchronized(lock) {
+            if (waiters[key] === expected) waiters.remove(key) else null
+        } ?: return
         waiter.promise.resolve(result)
     }
 

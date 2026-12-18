@@ -1,6 +1,7 @@
 package pico.onebot.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -86,6 +87,32 @@ class CoalescingWaitersTest {
             coalescer.reset()
             val outcome = future.get(1, TimeUnit.SECONDS)
             assertTrue(outcome is CoalescingWaiters.Outcome.Cancelled)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun timedOutCallersLateFailureDoesNotCancelRetry() {
+        val coalescer = CoalescingWaiters<Int, String>()
+        val failedStart = AtomicReference<(Int, String) -> Unit>()
+        // A 在 30ms 内没有结果/失败，超时离开并移除自己的 waiter。
+        assertNull(coalescer.await(1, 30L) { fail -> failedStart.set(fail) })
+
+        val pool = Executors.newSingleThreadExecutor()
+        val retryStarted = CountDownLatch(1)
+        try {
+            // B 在同一 key 上发起新请求，捕获新的 waiter。
+            val retry = pool.submit<CoalescingWaiters.Outcome<String>?> {
+                coalescer.await(1, 2_000L) { _ -> retryStarted.countDown() }
+            }
+            assertTrue(retryStarted.await(1, TimeUnit.SECONDS))
+
+            // A 的内核失败回调迟到：不能删 B 的等待项，也不能把 A 的错误塞给 B。
+            failedStart.get().invoke(42, "stale kernel error")
+            coalescer.complete(1, CoalescingWaiters.Outcome.Success("retry ok"))
+            val outcome = retry.get(1, TimeUnit.SECONDS) as CoalescingWaiters.Outcome.Success<String>
+            assertEquals("retry ok", outcome.value)
         } finally {
             pool.shutdownNow()
         }

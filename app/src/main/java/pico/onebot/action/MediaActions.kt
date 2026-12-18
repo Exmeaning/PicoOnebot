@@ -97,9 +97,12 @@ object MediaActions {
             null
         }
         fun remainingMs(defaultMs: Long): Long {
-            val deadline = deadlineNs ?: return defaultMs
+            val configured = defaultMs.coerceAtLeast(1L)
+            val deadline = deadlineNs ?: return configured
             val leftNs = deadline - System.nanoTime()
-            return if (leftNs <= 0L) 0L else (leftNs + 999_999L) / 1_000_000L
+            if (leftNs <= 0L) return 0L
+            // 预算只能收紧配置上限，不能把较短的 kernelCallTimeoutMs 放宽到 5 秒。
+            return minOf(configured, (leftNs + 999_999L) / 1_000_000L)
         }
 
         // 合并转发内部的媒体走不通内核下载(内层 msgId 不是会话里的真实消息,永不回调),

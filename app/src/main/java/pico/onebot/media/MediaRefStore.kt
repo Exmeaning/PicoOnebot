@@ -1,5 +1,7 @@
 package pico.onebot.media
 
+import pico.onebot.kernel.KernelGate
+
 /**
  * 收到的媒体元素 → 定位它所需的四元组。
  *
@@ -65,10 +67,16 @@ object MediaRefStore {
 
     /**
      * @param keys 唯一键,后写覆盖。
-     * @param weakKeys 用户可控、可能跨会话重名的键,同名多候选时 [lookup] 报歧义而不是返回最后一个。
+    * @param weakKeys 用户可控、可能跨会话重名的键,同名多候选时 [lookup] 报歧义而不是返回最后一个。
      */
     @Synchronized
-    fun put(ref: Ref, keys: List<String?>, weakKeys: List<String?>) {
+    fun put(
+        ref: Ref,
+        keys: List<String?>,
+        weakKeys: List<String?>,
+        expectedEpoch: Long? = null
+    ) {
+        if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
         for (k in keys) {
             if (k.isNullOrEmpty()) continue
             val slot = Slot(false)

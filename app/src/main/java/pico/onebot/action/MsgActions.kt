@@ -411,8 +411,9 @@ object MsgActions {
 
     private fun getMsg(p: JSONObject): JSONObject {
         if (!KernelGate.ready) return Ob.notReady("get_msg")
-        val msgService = KernelGate.msgService() ?: return Ob.notReady("get_msg(msgService)")
         val epoch = KernelGate.currentEpoch()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("get_msg")
+        val msgService = KernelGate.msgService() ?: return Ob.notReady("get_msg(msgService)")
         if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("get_msg")
         val messageId = optIntParam(p, "message_id")
         val entry = MsgIdStore.byMessageId(messageId)
@@ -445,13 +446,17 @@ object MsgActions {
             if (!KernelGate.isEpochCurrent(epoch)) {
                 return Ob.failed(Ob.RC_KERNEL_ERROR, "get_msg: 会话已切换，旧结果已丢弃")
             }
-            MsgIdStore.updateSeq(rec.msgId, rec.msgSeq)
+            MsgIdStore.updateSeq(rec.msgId, rec.msgSeq, expectedEpoch = epoch)
         }
         if (!KernelGate.isEpochCurrent(epoch)) {
             return Ob.failed(Ob.RC_KERNEL_ERROR, "get_msg: 会话已切换，旧结果已丢弃")
         }
-        val body = MsgCodec.toMessageBody(rec)
-            ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "该消息无法解码为 OneBot 格式")
+        val body = MsgCodec.toMessageBody(rec, epoch) ?: run {
+            if (!KernelGate.isEpochCurrent(epoch)) {
+                return Ob.failed(Ob.RC_KERNEL_ERROR, "get_msg: 会话已切换，旧结果已丢弃")
+            }
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "该消息无法解码为 OneBot 格式")
+        }
         // 刚发出的图片在实时事件里 url 可能尚未落定，get_msg 回填时再经 get_image
         // 落成本实例的媒体地址，避免客户端加载失败后切走再切回才恢复。
         MediaUrlResolver.fillMessage(

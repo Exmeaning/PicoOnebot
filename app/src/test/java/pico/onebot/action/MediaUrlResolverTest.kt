@@ -142,4 +142,30 @@ class MediaUrlResolverTest {
         val data = body.getJSONArray("message").getJSONObject(0).getJSONObject("data")
         assertEquals("https://original.example/pic.jpg", data.getString("url"))
     }
+
+    @Test
+    fun exhaustedNetworkBudgetStillPublishesLaterLocalImages() {
+        val segments = bodyWithImages(2).getJSONArray("message")
+        var networkCalls = 0
+        val n = MediaUrlResolver.fillSegments(
+            segments,
+            MediaUrlResolver.Budget(0, 1_000L),
+            allowNetwork = true,
+            urlAvailable = { true },
+            resolve = { networkCalls++; error("budget exhausted; network must not be called") },
+            resolveLocal = { data ->
+                if (data.optString("file") == "img1.jpg") {
+                    "http://100.70.120.64:3001/media/later-local"
+                } else {
+                    ""
+                }
+            }
+        )
+        assertEquals(1, n)
+        assertEquals(0, networkCalls)
+        assertEquals(
+            "http://100.70.120.64:3001/media/later-local",
+            segments.getJSONObject(1).getJSONObject("data").getString("url")
+        )
+    }
 }

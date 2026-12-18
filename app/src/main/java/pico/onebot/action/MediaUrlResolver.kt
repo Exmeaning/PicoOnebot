@@ -82,7 +82,8 @@ object MediaUrlResolver {
         allowNetwork: Boolean = true,
         urlAvailable: () -> Boolean = { PicoBoot.mediaUrlAvailable() },
         stillValid: () -> Boolean = { true },
-        resolve: (JSONObject) -> JSONObject = { ActionRouter.call("get_image", it) }
+        resolve: (JSONObject) -> JSONObject = { ActionRouter.call("get_image", it) },
+        resolveLocal: ((JSONObject) -> String)? = null
     ): Int {
         var resolved = 0
         for (i in 0 until segments.length()) {
@@ -96,7 +97,7 @@ object MediaUrlResolver {
 
             // 优先用消息记录里已经存在的本地文件；只做文件存在性检查和内存登记，
             // 不触发 downloadRichMedia，也不等待任何内核回调。
-            val local = localUrl(data, urlAvailable)
+            val local = resolveLocal?.invoke(data) ?: localUrl(data, urlAvailable)
             if (local.isNotEmpty()) {
                 data.put("url", local)
                 resolved++
@@ -105,7 +106,8 @@ object MediaUrlResolver {
 
             if (!allowNetwork) continue
             val remainingMs = budget.remainingMs()
-            if (budget.remaining <= 0 || remainingMs <= 0L) break
+            // 只跳过当前段的网络请求；后面的已落地本地图片仍应能发布。
+            if (budget.remaining <= 0 || remainingMs <= 0L) continue
             val params = JSONObject()
             for (key in keys) {
                 val value = data.optString(key)
