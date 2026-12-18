@@ -17,32 +17,36 @@ object SendTracker {
     /** KSENDSTATUS:0 失败、1 发送中、2 成功、3 成功但没有 seq。只有 2 带的 msgSeq 是服务端分配的真值。 */
     const val SEND_STATUS_OK = 2
 
-    private val waiting = ConcurrentHashMap<Long, Promise<MsgRecord>>()
+    /** 切号后 msgId 可重用，旧请求的 finally 不能移除新请求的回执。 */
+    data class Key(val epoch: Long, val msgId: Long)
+
+    private val waiting = ConcurrentHashMap<Key, Promise<MsgRecord>>()
 
     /**
      * 同一 msgId 的"服务端确认"记录。`onAddSendMsg` 的首条记录 seq 是占位值,真 seq 要等
      * sendStatus=2 的那次 `onMsgInfoListUpdate`;两者分开等,首条记录照旧立即返回。
      * 生命周期与 [waiting] 一致:[expect] 建、[forget] 删。
      */
-    private val confirmed = ConcurrentHashMap<Long, Promise<MsgRecord>>()
+    private val confirmed = ConcurrentHashMap<Key, Promise<MsgRecord>>()
 
-    fun expect(msgId: Long): Promise<MsgRecord> {
+    fun expect(key: Key): Promise<MsgRecord> {
         val p = Promise<MsgRecord>()
-        waiting[msgId] = p
-        confirmed[msgId] = Promise()
+        waiting[key] = p
+        confirmed[key] = Promise()
         return p
     }
 
-    fun forget(msgId: Long) {
-        waiting.remove(msgId)
-        confirmed.remove(msgId)
+    fun forget(key: Key) {
+        waiting.remove(key)
+        confirmed.remove(key)
     }
 
-    fun onRecordSeen(record: MsgRecord) {
+    fun onRecordSeen(record: MsgRecord, epoch: Long) {
+        val key = Key(epoch, record.msgId)
         if (record.sendStatus == SEND_STATUS_OK && record.msgSeq != 0L) {
-            confirmed[record.msgId]?.resolve(record)
+            confirmed[key]?.resolve(record)
         }
-        val p = waiting.remove(record.msgId) ?: return
+        val p = waiting.remove(key) ?: return
         p.resolve(record)
     }
 
@@ -50,8 +54,8 @@ object SendTracker {
      * 最多等 [timeoutMs] 拿服务端确认后的记录;拿不到返回 null(调用方照旧用首条记录,
      * 之后的确认更新由 MsgPipeline 补写进 MsgIdStore)。不是 [expect] 过的 msgId 直接返回 null。
      */
-    fun awaitConfirmed(msgId: Long, timeoutMs: Long): MsgRecord? =
-        confirmed[msgId]?.await(timeoutMs)
+    fun awaitConfirmed(key: Key, timeoutMs: Long): MsgRecord? =
+        confirmed[key]?.await(timeoutMs)
 
     fun pending(): Int = waiting.size
 
@@ -95,41 +99,43 @@ object SendTracker {
     }
 
     /**
-     * 按 `msgId` 索引,以插入序保存(最旧在前),避免哈希序淘汰误删刚写入的失败记录。
+     * 按会话代际与 `msgId` 索引,以插入序保存(最旧在前),避免哈希序淘汰误删刚写入的失败记录。
      */
     private val failuresLock = Any()
-    private val failures = LinkedHashMap<Long, SendFailure>()
+    private val failures = LinkedHashMap<Key, SendFailure>()
 
-    fun onSendError(msgId: Long, chatType: Int, peerUid: String, code: Int, msg: String) {
+    fun onSendError(msgId: Long, chatType: Int, peerUid: String, code: Int, msg: String, epoch: Long) {
+        val key = Key(epoch, msgId)
         if (msgId == 0L) return
         val f = SendFailure(msgId, chatType, peerUid, code, msg)
         val nowNs = f.atNs
         synchronized(failuresLock) {
-            failures.remove(msgId)
-            failures[msgId] = f
+            if (!KernelGate.isEpochCurrent(epoch)) return
+            failures.remove(key)
+            failures[key] = f
             if (failures.size > FAILURE_CAP) {
                 val ttlIt = failures.entries.iterator()
                 while (ttlIt.hasNext()) {
                     val e = ttlIt.next()
-                    if (e.key != msgId && (nowNs - e.value.atNs).coerceAtLeast(0L) > FAILURE_TTL_NS) {
+                    if (e.key != key && (nowNs - e.value.atNs).coerceAtLeast(0L) > FAILURE_TTL_NS) {
                         ttlIt.remove()
                     }
                 }
                 val evictIt = failures.entries.iterator()
                 while (failures.size > FAILURE_CAP && evictIt.hasNext()) {
                     val e = evictIt.next()
-                    if (e.key != msgId) evictIt.remove()
+                    if (e.key != key) evictIt.remove()
                 }
             }
         }
         // 正在等这条 msgId 落库的调用方不该再干等到超时
-        waiting.remove(msgId)?.resolve(null)
-        confirmed[msgId]?.resolve(null)
+        waiting.remove(key)?.resolve(null)
+        confirmed[key]?.resolve(null)
     }
 
     /** 取走这条 msgId 的异步投递失败(取走即清)。 */
-    fun takeFailure(msgId: Long): SendFailure? {
-        if (msgId == 0L) return null
-        return synchronized(failuresLock) { failures.remove(msgId) }
+    fun takeFailure(key: Key): SendFailure? {
+        if (key.msgId == 0L) return null
+        return synchronized(failuresLock) { failures.remove(key) }
     }
 }

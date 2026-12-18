@@ -78,25 +78,25 @@ object ForwardActions {
     private const val COST_FACE = 50
 
     fun register() {
-        ActionRouter.register("send_forward_msg") { p -> send(p, null) }
-        ActionRouter.register("send_group_forward_msg") { p -> send(p, "group") }
-        ActionRouter.register("send_private_forward_msg") { p -> send(p, "private") }
-        ActionRouter.register("forward_group_single_msg") { p -> forwardSingle(p, "group") }
-        ActionRouter.register("forward_friend_single_msg") { p -> forwardSingle(p, "private") }
+        ActionRouter.registerSession("send_forward_msg") { p, epoch -> send(p, epoch, null) }
+        ActionRouter.registerSession("send_group_forward_msg") { p, epoch -> send(p, epoch, "group") }
+        ActionRouter.registerSession("send_private_forward_msg") { p, epoch -> send(p, epoch, "private") }
+        ActionRouter.registerSession("forward_group_single_msg") { p, epoch -> forwardSingle(p, epoch, "group") }
+        ActionRouter.registerSession("forward_friend_single_msg") { p, epoch -> forwardSingle(p, epoch, "private") }
     }
 
     private fun optLongParam(p: JSONObject, key: String): Long {
         if (p.isNull(key)) return 0L
-        return MsgCodec.optNonNullString(p, key).trim().toLongOrNull() ?: p.optLong(key, 0L)
+        return JsonParamRules.strictLong(p.opt(key)) ?: 0L
     }
 
     private class Target(val contact: Contact, val chatType: Int)
 
     /** @return 目标会话,或一个失败回复 */
-    private fun resolveTarget(p: JSONObject, type: String): Any {
+    private fun resolveTarget(p: JSONObject, type: String, epoch: Long): Any {
         val groupId = optLongParam(p, "group_id")
         val userId = optLongParam(p, "user_id")
-        val effectiveType = type.ifEmpty { if (groupId > 0L) "group" else "private" }
+        val effectiveType = type.ifEmpty { if (p.has("group_id")) "group" else "private" }
         return when (effectiveType) {
             "group" -> {
                 if (groupId <= 0L) return Ob.failed(Ob.RC_BAD_PARAM, "group_id 缺失或非法")
@@ -104,7 +104,7 @@ object ForwardActions {
             }
             "private" -> {
                 if (userId <= 0L) return Ob.failed(Ob.RC_BAD_PARAM, "user_id 缺失或非法")
-                val uid = UinUidStore.uid(userId)
+                val uid = UinUidStore.uid(userId, epoch)
                 if (uid.isEmpty()) return Ob.failed(Ob.RC_NOT_READY, "拿不到 $userId 的 uid")
                 Target(Contact(CHAT_PRIVATE, uid, ""), CHAT_PRIVATE)
             }
@@ -112,11 +112,9 @@ object ForwardActions {
         }
     }
 
-    private fun send(p: JSONObject, forcedType: String? = null): JSONObject {
-        if (!KernelGate.ready) return Ob.notReady("send_forward_msg")
-
+    private fun send(p: JSONObject, epoch: Long, forcedType: String?): JSONObject {
         val rawType = forcedType ?: MsgCodec.optNonNullString(p, "message_type").trim()
-        val target = resolveTarget(p, rawType)
+        val target = resolveTarget(p, rawType, epoch)
         if (target !is Target) return target as JSONObject
         val dst = target.contact
         val dstChatType = target.chatType
@@ -157,12 +155,13 @@ object ForwardActions {
 
         val nodes = ArrayList<ForwardPlan.Node<MsgElement>>()
         for (i in 0 until raw.length()) {
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_forward_msg")
             val seg = raw.optJSONObject(i) ?: continue
             if (MsgCodec.optNonNullString(seg, "type") != "node") {
                 return Ob.failed(Ob.RC_BAD_PARAM, "第 $i 段不是 node")
             }
             val node = try {
-                toNode(seg.optJSONObject("data") ?: JSONObject(), i)
+                toNode(seg.optJSONObject("data") ?: JSONObject(), i, epoch)
             } catch (t: MsgCodec.BadSegmentParam) {
                 return Ob.failed(Ob.RC_BAD_PARAM, "node[$i] 参数非法: " + (t.message ?: ""))
             } catch (t: MsgCodec.UnsupportedSegment) {
@@ -201,25 +200,25 @@ object ForwardActions {
                 t.message + "(可调大 forwardMaxMessages,或在机器人框架侧缩短内容)"
             ).put("data", JSONObject().put("mode", mode).put("planned_count", t.count))
         }
-        return sendPlanned(dst, dstChatType, plan, mode, nodes.size)
+        return sendPlanned(dst, dstChatType, plan, mode, nodes.size, epoch)
     }
 
     private class NodeError(msg: String) : RuntimeException(msg)
 
     /** node 既可能带自定义 content,也可能只给一个已存在消息的 id。 */
-    private fun toNode(data: JSONObject, index: Int): ForwardPlan.Node<MsgElement> {
+    private fun toNode(data: JSONObject, index: Int, epoch: Long): ForwardPlan.Node<MsgElement> {
         val name = MsgCodec.optNonNullString(data, "nickname")
             .ifEmpty { MsgCodec.optNonNullString(data, "name") }
         if (!data.isNull("content")) {
             val content = expandNested(MsgCodec.normalize(data.opt("content")), 1)
-            return ForwardPlan.Node(name, classify(MsgCodec.toElements(content)))
+            return ForwardPlan.Node(name, classify(MsgCodec.toElements(content, epoch)))
         }
         val refId = MsgCodec.optNonNullString(data, "id").trim()
             .ifEmpty { MsgCodec.optNonNullString(data, "message_id").trim() }
         if (refId.isEmpty()) throw NodeError("node[$index] 既没有 content 也没有 id")
         val entry = MsgIdStore.byMessageId(refId.toIntOrNull() ?: -1)
             ?: throw NodeError("node[$index] 的 id 不是已知 message_id: $refId")
-        val rec = loadRecord(entry.chatType, entry.peerUid, entry.msgId)
+        val rec = loadRecord(entry.chatType, entry.peerUid, entry.msgId, epoch)
             ?: throw NodeError("node[$index] 引用的消息已取不到 (message_id=$refId)")
         val shown = name.ifEmpty {
             // 不用 sendRemarkName:那是机器人账号给好友起的备注,降级后的文字可能发进别的群
@@ -345,8 +344,9 @@ object ForwardActions {
 
     private data class LoadResult(val code: Int, val msg: String, val records: ArrayList<MsgRecord>?)
 
-    private fun loadRecord(chatType: Int, peerUid: String, msgId: Long): MsgRecord? {
+    private fun loadRecord(chatType: Int, peerUid: String, msgId: Long, epoch: Long): MsgRecord? {
         val svc = KernelGate.msgService() ?: return null
+        if (!KernelGate.isEpochCurrent(epoch)) return null
         val result = Promise<LoadResult>()
         return try {
             svc.getMsgsByMsgId(
@@ -356,6 +356,7 @@ object ForwardActions {
                 }
             )
             val res = result.await(Config.kernelTimeoutMs)
+            if (!KernelGate.isEpochCurrent(epoch)) return null
             if (res == null) {
                 PicoLog.w("加载被引用消息超时 msgId=$msgId")
                 null
@@ -363,7 +364,7 @@ object ForwardActions {
                 PicoLog.w("加载被引用消息失败 msgId=$msgId code=${res.code} ${res.msg}")
                 null
             } else {
-                res.records?.firstOrNull()
+                res.records?.firstOrNull { it.msgId == msgId }
             }
         } catch (t: Throwable) {
             PicoLog.w("加载被引用消息失败 msgId=$msgId", t)
@@ -379,6 +380,7 @@ object ForwardActions {
         plan: List<List<ForwardPlan.Piece<MsgElement>>>,
         mode: String,
         nodeCount: Int,
+        epoch: Long,
     ): JSONObject {
         val ids = JSONArray()
         for ((i, msg) in plan.withIndex()) {
@@ -389,7 +391,7 @@ object ForwardActions {
                     is ForwardPlan.Piece.Elem -> elements.add(piece.element)
                 }
             }
-            val resp = MsgActions.sendElements(dst, chatType, elements)
+            val resp = MsgActions.sendElements(dst, chatType, elements, epoch)
             if (resp.optInt("retcode", -1) != 0) {
                 // 前面已经发出去的收不回来,所以如实报告"发了几条、断在哪"
                 return Ob.failed(
@@ -424,27 +426,27 @@ object ForwardActions {
 
     private class FwdResult(val code: Int, val msg: String)
 
-    private fun forwardSingle(p: JSONObject, type: String): JSONObject {
-        if (!KernelGate.ready) return Ob.notReady("forward_single_msg")
+    private fun forwardSingle(p: JSONObject, epoch: Long, type: String): JSONObject {
         val svc = KernelGate.msgService() ?: return Ob.notReady("forward_single_msg(msgService)")
-        val target = resolveTarget(p, type)
+        val target = resolveTarget(p, type, epoch)
         if (target !is Target) return target as JSONObject
 
         val messageId = MsgCodec.optNonNullString(p, "message_id").trim().toIntOrNull()
             ?: return Ob.failed(Ob.RC_BAD_PARAM, "message_id 缺失或非法")
         val entry = MsgIdStore.byMessageId(messageId)
             ?: return Ob.failed(Ob.RC_BAD_PARAM, "未知 message_id: $messageId")
-        val rec = loadRecord(entry.chatType, entry.peerUid, entry.msgId)
+        val rec = loadRecord(entry.chatType, entry.peerUid, entry.msgId, epoch)
             ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "取不到 message_id=$messageId 对应的消息")
 
         // 内核转发一条合并转发时要重新上传转发包,手表上这一步被拒,而且回调照样报成功(实测)。
         // 所以含转发的消息改为复用 resId 直接发卡片。
         cardOf(rec, entry)?.let { card ->
-            val resp = MsgActions.sendElements(target.contact, target.chatType, arrayListOf(card))
+            val resp = MsgActions.sendElements(target.contact, target.chatType, arrayListOf(card), epoch)
             if (resp.optInt("retcode", -1) == 0) PicoLog.i("forward single: 以卡片方式转发 message_id=$messageId")
             return resp
         }
 
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("forward_single_msg")
         val pr = Promise<FwdResult>()
         try {
             svc.forwardMsg(

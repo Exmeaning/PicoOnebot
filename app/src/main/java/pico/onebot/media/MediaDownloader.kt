@@ -57,8 +57,11 @@ object MediaDownloader {
         msgId: Long,
         elementId: Long,
         existing: String?,
-        thumb: Boolean = false
+        thumb: Boolean = false,
+        timeoutMs: Long = Config.kernelTimeoutMs,
+        expectedEpoch: Long
     ): File {
+        if (!KernelGate.isEpochCurrent(expectedEpoch)) throw DownloadError("会话已切换")
         if (!existing.isNullOrEmpty()) {
             val f = File(existing)
             if (f.isFile && f.length() > 0) return f
@@ -72,6 +75,7 @@ object MediaDownloader {
         val promise: Promise<String>
         val isInitiator: Boolean
         synchronized(waitingLock) {
+            if (!KernelGate.isEpochCurrent(expectedEpoch)) throw DownloadError("会话已切换")
             val cur = waiting[k]
             if (cur != null) {
                 promise = cur
@@ -98,6 +102,7 @@ object MediaDownloader {
                 req.downSourceType = 0
                 req.fileModelId = 0
 
+                if (!KernelGate.isEpochCurrent(expectedEpoch)) throw DownloadError("会话已切换")
                 started.incrementAndGet()
                 try {
                     svc.downloadRichMedia(req)
@@ -112,12 +117,13 @@ object MediaDownloader {
             }
 
             val path = try {
-                promise.await(Config.kernelTimeoutMs)
+                promise.await(timeoutMs)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 failed.incrementAndGet()
                 throw DownloadError("下载等待被中断 (msgId=" + msgId + " elementId=" + elementId + ")")
             }
+            if (!KernelGate.isEpochCurrent(expectedEpoch)) throw DownloadError("会话已切换")
             if (path.isNullOrEmpty()) {
                 failed.incrementAndGet()
                 throw DownloadError("下载超时或内核未回调 (msgId=" + msgId + " elementId=" + elementId + ")")
@@ -143,7 +149,7 @@ object MediaDownloader {
     }
 
     /** 由 MsgListenerProxy 在内核回调线程上调用 —— 只做配对和唤醒,不做任何 IO。 */
-    fun onComplete(info: Any?) {
+    fun onComplete(info: Any?, expectedEpoch: Long) {
         val i = info as? FileTransNotifyInfo ?: return
         PicoLog.d(
             "richmedia done msgId=" + i.msgId + " elemId=" + i.msgElementId +
@@ -158,6 +164,7 @@ object MediaDownloader {
 
         val inferredThumb = inferThumb(i, path)
         val target: Promise<String>? = synchronized(waitingLock) {
+            if (!KernelGate.isEpochCurrent(expectedEpoch)) return
             val found = if (inferredThumb != null) {
                 val exactKey = key(i.msgId, i.msgElementId, inferredThumb)
                 waiting[exactKey]?.let { exactKey to it }

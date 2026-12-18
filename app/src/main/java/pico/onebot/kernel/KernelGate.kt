@@ -267,7 +267,7 @@ object KernelGate {
                 if (shouldTransportUp) transitionLocked(State.TRANSPORT_UP)
             }
             if (shouldLose) {
-                onSessionLost(if (live == null) "no_session" else "not_logged_in")
+                onSessionLost(if (live == null) "no_session" else "not_logged_in", epochAtStart)
             } else if (shouldTransportUp) {
                 drainStateTransitions()
             }
@@ -275,7 +275,7 @@ object KernelGate {
         }
 
         if (cached != null && cached !== live) {
-            onSessionLost("session_replaced")
+            onSessionLost("session_replaced", epochAtStart)
             // 下一轮探测在新 epoch 上接管 live
             return
         }
@@ -301,7 +301,7 @@ object KernelGate {
                 (selfUidCache.isNotEmpty() && uid.isNotEmpty() && selfUidCache != uid)
         }
         if (accountChanged) {
-            onSessionLost("account_changed")
+            onSessionLost("account_changed", epochAtStart)
             return
         }
         // 在进入 State.LOGGED_IN (ready=true) 之前先完成账号消息库切换，防止并发 send_msg 写入被 clearMemoryLocked 抹除
@@ -332,7 +332,7 @@ object KernelGate {
 
         if (needRegisterListener) {
             val msg = safe { live.msgService } ?: return
-            val id = MsgListenerProxy.register(msg)
+            val id = MsgListenerProxy.register(msg, epochAtStart)
             if (id != 0L) {
                 val committed = synchronized(this) {
                     if (sessionEpoch != epochAtStart || loggingOutCount > 0 || sessionRef !== live || listenerId != 0L) {
@@ -364,11 +364,13 @@ object KernelGate {
     }
 
     /** 被踢/会话失效时回落,下一轮探测会重新注册监听器。 */
-    fun onSessionLost(reason: String) {
+    @JvmOverloads
+    fun onSessionLost(reason: String, expectedEpoch: Long? = null) {
         val oldId: Long
         val oldSession: IQQNTWrapperSession?
         val transitioned: Boolean
         synchronized(this) {
+            if (expectedEpoch != null && sessionEpoch != expectedEpoch) return
             if (listenerId == 0L && sessionRef == null && state == State.LOGGED_OUT && reason != "api_logout") return
             loggingOutCount++
             oldId = listenerId
@@ -405,6 +407,7 @@ object KernelGate {
             SendTracker.reset()
             ReadReporter.reset()
             MsgWatchdog.reset()
+            ExtraKernelStore.reset()
             pico.onebot.msg.MsgIdStore.onSessionLost()
             pico.onebot.media.MediaRefStore.reset()
             pico.onebot.msg.ForwardStore.reset()

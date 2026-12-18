@@ -65,4 +65,13 @@ class ForwardStoreTest {
         ForwardStore.put("res-y", 2, "groupB", 3L, keepExisting = true)
         assertEquals("groupB", ForwardStore.locate("res-y")!!.peerUid)
     }
+
+    @Test
+    fun staleForwardCannotCreateOrReplaceMapping() {
+        ForwardStore.put("root", 2, "current", 1001L)
+        ForwardStore.put("root", 2, "old", 2001L, expectedEpoch = -1)
+        ForwardStore.put("nested", 2, "old", 2002L, expectedEpoch = -1)
+        assertEquals(1001L, ForwardStore.locate("root")!!.rootMsgId)
+        assertNull(ForwardStore.locate("nested"))
+    }
 }

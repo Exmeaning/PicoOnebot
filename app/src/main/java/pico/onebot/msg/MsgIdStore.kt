@@ -24,7 +24,9 @@ object MsgIdStore {
         val chatType: Int,
         val peerUid: String,
         val senderUin: Long,
-        val time: Long
+        val time: Long,
+        /** msgSeq 是否已由服务端确认（发送时的占位 seq 不能用于回应等按 seq 定位的操作）。 */
+        val seqConfirmed: Boolean = true
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("message_id", messageId)
@@ -34,6 +36,7 @@ object MsgIdStore {
             .put("peer_uid", peerUid)
             .put("sender_uin", senderUin)
             .put("time", time)
+            .put("seq_confirmed", seqConfirmed)
     }
 
     private class SaveSnap(
@@ -123,7 +126,7 @@ object MsgIdStore {
         val fromLegacy = (sourceFile != null && sourceFile == legacy)
         // 定时落盘可能正在 io 线程上写同一个文件(onSessionLost 时 dirty 已被它清零,不会在这里排队);
         // 拿 saveLock 等它写完再读,否则读到 rename 之前的旧文件,最近几秒的映射就永久丢了。
-        val parsed = sourceFile?.let { synchronized(saveLock) { readEntriesFromFile(it) } }
+        val parsed = sourceFile?.let { synchronized(saveLock) { readEntriesFromFile(it, uin) } }
 
         val migratedSnap: SaveSnap? = synchronized(this) {
             if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
@@ -133,7 +136,7 @@ object MsgIdStore {
             file = acctFile
             if (parsed != null) {
                 if (parsed.reserved) {
-                    for (e in parsed.entries) put(e, bumpCounter = false)
+                    for (e in parsed.entries) put(e, bumpCounter = false, seqIfAbsent = !e.seqConfirmed)
                     // 计数器以文件里记的(已含预留段的)值为准,不让旧条目把它拉回去:
                     // 回绕后条目号可能比计数器大,按条目推进会重新落进"可能已发出但没落盘"的那一段。
                     // 与现存条目撞号由 nextId 跳过。
@@ -142,7 +145,7 @@ object MsgIdStore {
                     // 旧版本写的文件没有预留段:照旧按条目推进,再补跳一段,
                     // 升级后第一次启动也不会复用旧版本强杀前发出、但没来得及落盘的号。
                     counter = parsed.counter
-                    for (e in parsed.entries) put(e)
+                    for (e in parsed.entries) put(e, seqIfAbsent = !e.seqConfirmed)
                     counter = MsgIdCounter.advance(counter, MsgIdCounter.RESERVE)
                 }
             }
@@ -206,7 +209,7 @@ object MsgIdStore {
     /** @param reserved 文件是新格式,counter 已含落盘时的预留段 */
     private class LoadedFile(val counter: Int, val reserved: Boolean, val entries: List<Entry>)
 
-    private fun readEntriesFromFile(f: File): LoadedFile? {
+    private fun readEntriesFromFile(f: File, activeUin: Long): LoadedFile? {
         if (!f.isFile) return null
         return try {
             val root = JSONObject(f.readText())
@@ -218,15 +221,26 @@ object MsgIdStore {
                 val messageId = o.optInt("message_id", 0)
                 if (messageId <= 0) continue
                 val peerUid = if (o.isNull("peer_uid")) "" else o.optString("peer_uid", "")
+                val senderUin = o.optLong("sender_uin")
+                val msgSeq = o.optLong("msg_seq")
+                val seqConfirmed = if (o.has("seq_confirmed")) {
+                    o.optBoolean("seq_confirmed", false)
+                } else {
+                    // 旧快照没有确认标记：入站消息带的是真 seq；自发消息可能是
+                    // sendStatus=2 之前的占位值，升级后先视为未确认，等 get_msg /
+                    // 历史返回成功记录时再 updateSeq。
+                    msgSeq != 0L && senderUin != 0L && senderUin != activeUin
+                }
                 list.add(
                     Entry(
                         messageId,
                         o.optLong("msg_id"),
-                        o.optLong("msg_seq"),
+                        msgSeq,
                         o.optInt("chat_type"),
                         peerUid,
-                        o.optLong("sender_uin"),
-                        o.optLong("time")
+                        senderUin,
+                        o.optLong("time"),
+                        seqConfirmed
                     )
                 )
             }
@@ -251,19 +265,56 @@ object MsgIdStore {
         senderUin: Long,
         time: Long,
         seqUnconfirmed: Boolean = false
+    ): Entry = assignLocked(msgId, msgSeq, chatType, peerUid, senderUin, time, seqUnconfirmed)
+
+    /**
+     * 发送或解码消息时在 MsgIdStore 的锁内校验账号代际，旧账号的迟到记录
+     * 不写缓存。与 [onSessionLost]/[switchAccount] 的清空互斥；不在这里等任何内核回调。
+     */
+    @Synchronized
+    fun assignForEpoch(
+        msgId: Long,
+        msgSeq: Long,
+        chatType: Int,
+        peerUid: String,
+        senderUin: Long,
+        time: Long,
+        seqUnconfirmed: Boolean = false,
+        expectedEpoch: Long
+    ): Entry? {
+        if (!KernelGate.isEpochCurrent(expectedEpoch)) return null
+        return assignLocked(msgId, msgSeq, chatType, peerUid, senderUin, time, seqUnconfirmed)
+    }
+
+    private fun assignLocked(
+        msgId: Long,
+        msgSeq: Long,
+        chatType: Int,
+        peerUid: String,
+        senderUin: Long,
+        time: Long,
+        seqUnconfirmed: Boolean
     ): Entry {
         if (msgId != 0L) {
             byMsgId[msgId]?.let { existing ->
-                val newSeq = if (existing.msgSeq == 0L && msgSeq != 0L) msgSeq else existing.msgSeq
+                val incomingConfirmed = !seqUnconfirmed && msgSeq != 0L
+                val newSeq = when {
+                    existing.msgSeq == 0L -> msgSeq
+                    // 占位 seq 不能挡住服务端确认后的真 seq（即使两者恰好不同）。
+                    !existing.seqConfirmed && incomingConfirmed -> msgSeq
+                    else -> existing.msgSeq
+                }
                 val newChatType = if (existing.chatType == 0 && chatType != 0) chatType else existing.chatType
                 val newPeerUid = if (existing.peerUid.isEmpty() && peerUid.isNotEmpty()) peerUid else existing.peerUid
                 val newSenderUin = if (existing.senderUin == 0L && senderUin != 0L) senderUin else existing.senderUin
                 val newTime = if (existing.time == 0L && time != 0L) time else existing.time
+                val newConfirmed = existing.seqConfirmed || incomingConfirmed
                 if (newSeq == existing.msgSeq &&
                     newChatType == existing.chatType &&
                     newPeerUid == existing.peerUid &&
                     newSenderUin == existing.senderUin &&
-                    newTime == existing.time
+                    newTime == existing.time &&
+                    newConfirmed == existing.seqConfirmed
                 ) {
                     return existing
                 }
@@ -274,7 +325,8 @@ object MsgIdStore {
                     newChatType,
                     newPeerUid,
                     newSenderUin,
-                    newTime
+                    newTime,
+                    newConfirmed
                 )
                 byMessageId[updated.messageId] = updated
                 byMsgId[updated.msgId] = updated
@@ -289,7 +341,10 @@ object MsgIdStore {
                 return updated
             }
         }
-        val e = Entry(nextId(), msgId, msgSeq, chatType, peerUid, senderUin, time)
+        val e = Entry(
+            nextId(), msgId, msgSeq, chatType, peerUid, senderUin, time,
+            seqConfirmed = !seqUnconfirmed && msgSeq != 0L
+        )
         put(e, seqIfAbsent = seqUnconfirmed)
         markDirtyLocked()
         return e
@@ -299,15 +354,14 @@ object MsgIdStore {
      * 用服务端确认后的 msgSeq 覆盖已登记的 seq。
      *
      * 自己发的消息在 `onAddSendMsg` 时 seq 还是占位值(连续几条发送共用同一个),
-     * 服务端分配的真 seq 要等 sendStatus=成功 的那次更新才带回来。[assign] 只补 0 值,
-     * 不会纠正占位值 —— 结果别人回复机器人的消息时按真 seq 查 [bySeq] 查不到。
-     * 只应在确认过的记录(sendStatus=2)上调用。
+     * 收到 sendStatus=2 的更新时直接修正 [bySeq]，无需等到下一次完整解码。
      */
     @Synchronized
-    fun updateSeq(msgId: Long, msgSeq: Long): Boolean {
+    fun updateSeq(msgId: Long, msgSeq: Long, expectedEpoch: Long? = null): Boolean {
+        if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return false
         if (msgId == 0L || msgSeq == 0L) return false
         val existing = byMsgId[msgId] ?: return false
-        if (existing.msgSeq == msgSeq) return false
+        if (existing.msgSeq == msgSeq && existing.seqConfirmed) return false
         val updated = Entry(
             existing.messageId,
             existing.msgId,
@@ -315,11 +369,12 @@ object MsgIdStore {
             existing.chatType,
             existing.peerUid,
             existing.senderUin,
-            existing.time
+            existing.time,
+            true
         )
         byMessageId[updated.messageId] = updated
         byMsgId[updated.msgId] = updated
-        if (existing.msgSeq != 0L) {
+        if (existing.msgSeq != 0L && existing.msgSeq != updated.msgSeq) {
             val oldSk = seqKey(existing.chatType, existing.peerUid, existing.msgSeq)
             if (bySeq[oldSk] === existing) bySeq.remove(oldSk)
         }

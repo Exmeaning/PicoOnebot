@@ -37,6 +37,9 @@ object Ob {
     fun notReady(what: String): JSONObject =
         failed(RC_NOT_READY, "$what:内核未就绪(当前状态 " + KernelGate.state + ")")
 
+    fun sessionChanged(what: String): JSONObject =
+        failed(RC_KERNEL_ERROR, "$what: 会话已切换，旧结果已丢弃")
+
     /** 事件公共字段:time / self_id / post_type。 */
     fun event(postType: String): JSONObject = JSONObject()
         .put("time", System.currentTimeMillis() / 1000)

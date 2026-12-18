@@ -70,11 +70,12 @@ object UinUidStore {
         }
     }
 
-    fun feed(uid: String?, uin: Long, persist: Boolean = true) {
+    fun feed(uid: String?, uin: Long, persist: Boolean = true, expectedEpoch: Long? = null) {
         if (uid.isNullOrEmpty() || uin <= 0) return
-        negUidMiss.remove(uid)
-        negUinMiss.remove(uin)
         val changed = synchronized(mapLock) {
+            if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
+            negUidMiss.remove(uid)
+            negUinMiss.remove(uin)
             val oldUin = uidToUin[uid]
             if (oldUin != null && oldUin != uin && uinToUid[oldUin] == uid) {
                 uinToUid.remove(oldUin)
@@ -104,8 +105,9 @@ object UinUidStore {
     }
 
     /** uid → uin,缓存未命中时问内核。 */
-    fun uin(uid: String?): Long {
+    fun uin(uid: String?, expectedEpoch: Long? = null): Long {
         if (uid.isNullOrEmpty()) return 0
+        if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return 0
         synchronized(mapLock) { uidToUin[uid] }?.let {
             hits.incrementAndGet()
             return it
@@ -119,13 +121,15 @@ object UinUidStore {
             negUidMiss.remove(uid, failedAtNs)
         }
         misses.incrementAndGet()
-        val epoch = KernelGate.currentEpoch()
+        val epoch = expectedEpoch ?: KernelGate.currentEpoch()
         val svc = KernelGate.profileService() ?: return 0
+        if (!KernelGate.isEpochCurrent(epoch)) return 0
         return try {
             val map = svc.getUinByUid("", arrayListOf(uid))
             val uin = map?.get(uid) ?: 0L
+            if (!KernelGate.isEpochCurrent(epoch)) return 0
             if (uin > 0) {
-                feed(uid, uin)
+                feed(uid, uin, expectedEpoch = epoch)
             } else {
                 recordUidMiss(uid, System.nanoTime(), epoch)
             }
@@ -138,8 +142,9 @@ object UinUidStore {
     }
 
     /** uin → uid,私聊发消息必须先拿到 uid。 */
-    fun uid(uin: Long): String {
+    fun uid(uin: Long, expectedEpoch: Long? = null): String {
         if (uin <= 0) return ""
+        if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return ""
         synchronized(mapLock) {
             uinToUid[uin]?.also { u ->
                 // 同步触碰 LRU 访问序
@@ -158,13 +163,15 @@ object UinUidStore {
             negUinMiss.remove(uin, failedAtNs)
         }
         misses.incrementAndGet()
-        val epoch = KernelGate.currentEpoch()
+        val epoch = expectedEpoch ?: KernelGate.currentEpoch()
         val svc = KernelGate.profileService() ?: return ""
+        if (!KernelGate.isEpochCurrent(epoch)) return ""
         return try {
             val map = svc.getUidByUin("", arrayListOf(uin))
             val uid = map?.get(uin) ?: ""
+            if (!KernelGate.isEpochCurrent(epoch)) return ""
             if (uid.isNotEmpty()) {
-                feed(uid, uin)
+                feed(uid, uin, expectedEpoch = epoch)
             } else {
                 recordUinMiss(uin, System.nanoTime(), epoch)
             }

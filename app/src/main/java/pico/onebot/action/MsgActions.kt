@@ -42,62 +42,65 @@ object MsgActions {
     private val limiter by lazy { RateLimiter { Config.sendRatePerSec } }
 
     fun register() {
-        ActionRouter.register("send_msg") { p ->
+        ActionRouter.registerSession("send_msg") { p, epoch ->
             val rawType = MsgCodec.optNonNullString(p, "message_type").trim()
             val type = if (rawType.isNotEmpty()) {
                 rawType
-            } else if (optLongParam(p, "group_id") > 0L) {
+            } else if (p.has("group_id")) {
+                // 显式群号即使非法也只能走群号校验，不能把内容改发给 user_id。
                 "group"
             } else {
                 "private"
             }
             when (type) {
-                "group" -> sendGroup(p)
-                "private" -> sendPrivate(p)
+                "group" -> sendGroup(p, epoch)
+                "private" -> sendPrivate(p, epoch)
                 else -> Ob.failed(Ob.RC_BAD_PARAM, "非法 message_type: $type (仅支持 group / private)")
             }
         }
-        ActionRouter.register("send_group_msg") { p -> sendGroup(p) }
-        ActionRouter.register("send_private_msg") { p -> sendPrivate(p) }
-        ActionRouter.register("delete_msg") { p -> deleteMsg(p) }
-        ActionRouter.register("get_msg") { p -> getMsg(p) }
-        ActionRouter.register("get_forward_msg") { p -> getForwardMsg(p) }
-        ActionRouter.register("mark_msg_as_read") { p -> markMsgAsRead(p) }
+        ActionRouter.registerSession("send_group_msg", ::sendGroup)
+        ActionRouter.registerSession("send_private_msg", ::sendPrivate)
+        ActionRouter.registerSession("delete_msg", ::deleteMsg)
+        ActionRouter.registerSession("get_msg", ::getMsg)
+        ActionRouter.registerSession("get_forward_msg", ::getForwardMsg)
+        ActionRouter.registerSession("mark_msg_as_read") { p, epoch -> markMsgAsRead(p, epoch, null) }
+        ActionRouter.registerSession("mark_group_msg_as_read") { p, epoch -> markMsgAsRead(p, epoch, CHAT_GROUP) }
+        ActionRouter.registerSession("mark_private_msg_as_read") { p, epoch -> markMsgAsRead(p, epoch, CHAT_PRIVATE) }
     }
 
     private fun optLongParam(p: JSONObject, key: String): Long {
-        if (p.isNull(key)) return 0L
-        return MsgCodec.optNonNullString(p, key).trim().toLongOrNull() ?: p.optLong(key, 0L)
+        if (!p.has(key) || p.isNull(key)) return 0L
+        return JsonParamRules.strictLong(p.opt(key)) ?: 0L
     }
 
     private fun optIntParam(p: JSONObject, key: String): Int {
-        if (p.isNull(key)) return 0
-        return MsgCodec.optNonNullString(p, key).trim().toIntOrNull() ?: p.optInt(key, 0)
+        if (!p.has(key) || p.isNull(key)) return 0
+        val value = JsonParamRules.strictLong(p.opt(key)) ?: return 0
+        if (value < Int.MIN_VALUE.toLong() || value > Int.MAX_VALUE.toLong()) return 0
+        return value.toInt()
     }
 
     // ---------------- 发送 ----------------
 
-    private fun sendGroup(p: JSONObject): JSONObject {
+    private fun sendGroup(p: JSONObject, epoch: Long): JSONObject {
         val groupId = optLongParam(p, "group_id")
         if (groupId <= 0) return Ob.failed(Ob.RC_BAD_PARAM, "group_id 缺失或非法")
-        return send(Contact(CHAT_GROUP, groupId.toString(), ""), CHAT_GROUP, p)
+        return send(Contact(CHAT_GROUP, groupId.toString(), ""), CHAT_GROUP, p, epoch)
     }
 
-    private fun sendPrivate(p: JSONObject): JSONObject {
+    private fun sendPrivate(p: JSONObject, epoch: Long): JSONObject {
         val userId = optLongParam(p, "user_id")
         if (userId <= 0) return Ob.failed(Ob.RC_BAD_PARAM, "user_id 缺失或非法")
-        if (!KernelGate.ready) return Ob.notReady("send_private_msg")
         // 私聊的 peerUid 要的是 uid 字符串,不是 QQ 号
-        val uid = UinUidStore.uid(userId)
+        val uid = UinUidStore.uid(userId, epoch)
         if (uid.isEmpty()) {
             return Ob.failed(Ob.RC_NOT_READY, "拿不到 $userId 的 uid(需要先有一次交互或好友列表同步)")
         }
-        return send(Contact(CHAT_PRIVATE, uid, ""), CHAT_PRIVATE, p)
+        return send(Contact(CHAT_PRIVATE, uid, ""), CHAT_PRIVATE, p, epoch)
     }
 
-    private fun send(contact: Contact, chatType: Int, p: JSONObject): JSONObject {
-        if (!KernelGate.ready) return Ob.notReady("send_msg")
-        val msgService = KernelGate.msgService() ?: return Ob.notReady("send_msg(msgService)")
+    private fun send(contact: Contact, chatType: Int, p: JSONObject, epoch: Long): JSONObject {
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_msg")
 
         val raw = if (p.isNull("message")) null else p.opt("message")
         val elements: ArrayList<MsgElement> = try {
@@ -109,7 +112,7 @@ object MsgActions {
             } else {
                 MsgCodec.normalize(raw)
             }
-            MsgCodec.toElements(segments)
+            MsgCodec.toElements(segments, epoch)
         } catch (t: MsgCodec.BadSegmentParam) {
             return Ob.failed(Ob.RC_BAD_PARAM, t.message ?: "消息段参数非法")
         } catch (t: MsgCodec.UnsupportedSegment) {
@@ -129,27 +132,31 @@ object MsgActions {
         if (elements.size > 1 && elements.any { it.elementType == MsgCodec.T_ARK }) {
             return Ob.failed(Ob.RC_BAD_PARAM, "forward 段只能单独发送,不能和其他消息段放在同一条里")
         }
-        return sendElements(contact, chatType, elements)
+        return sendElements(contact, chatType, elements, epoch)
     }
 
     /** 发送主干:预生成 msgId → sendMsg → 等回执 + 等落库。合并转发的降级路径也走这里。 */
-    fun sendElements(contact: Contact, chatType: Int, elements: ArrayList<MsgElement>): JSONObject {
+    fun sendElements(contact: Contact, chatType: Int, elements: ArrayList<MsgElement>, epoch: Long): JSONObject {
         if (!KernelGate.ready) return Ob.notReady("send_msg")
         val msgService = KernelGate.msgService() ?: return Ob.notReady("send_msg(msgService)")
 
         if (!limiter.acquire()) return Ob.failed(Ob.RC_TIMEOUT, "发送限速排队超时")
 
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_msg")
         val msgId = try {
             msgService.generateMsgUniqueId(chatType, System.currentTimeMillis())
         } catch (t: Throwable) {
             return Ob.failed(Ob.RC_KERNEL_ERROR, "generateMsgUniqueId 失败: " + t.message)
         }
 
-        val recordPromise = SendTracker.expect(msgId)
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_msg")
+        val key = SendTracker.Key(epoch, msgId)
+        val recordPromise = SendTracker.expect(key)
         val result = Promise<OpResult>()
         val record: MsgRecord?
         val entry: MsgIdStore.Entry
         try {
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_msg")
             try {
                 msgService.sendMsg(
                     msgId,
@@ -178,9 +185,10 @@ object MsgActions {
 
             // 落库记录用来拿 msgSeq;拿不到也不算失败(消息已被内核接受)
             record = recordPromise.await(5000)
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_msg")
             // 但**异步投递失败**必须在这里结账:onSendMsgError 会把 recordPromise 用 null 完成,
             // 与"超时"不可区分。只看回调就回 ok,等于向上游谎报发送成功。
-            val failure = SendTracker.takeFailure(msgId)
+            val failure = SendTracker.takeFailure(key)
             if (failure != null) {
                 return Ob.failed(
                     Ob.RC_KERNEL_ERROR,
@@ -193,12 +201,12 @@ object MsgActions {
             val confirmedRec = if (record != null && record.sendStatus == SendTracker.SEND_STATUS_OK && record.msgSeq != 0L) {
                 record
             } else {
-                SendTracker.awaitConfirmed(msgId, CONFIRM_WAIT_MS)
+                SendTracker.awaitConfirmed(key, CONFIRM_WAIT_MS)
             }
             // 等确认期间服务端拒收的话,onSendError 会以 null 提前放行确认等待 —— 这里不再结一次账,
             // 就会对一条投递失败的消息回 ok(失败记录只能等 TTL 过期)。
             if (confirmedRec == null) {
-                SendTracker.takeFailure(msgId)?.let { late ->
+                SendTracker.takeFailure(key)?.let { late ->
                     return Ob.failed(
                         Ob.RC_KERNEL_ERROR,
                         "内核受理后投递失败 code=" + late.code + " " + late.msg + oversizeHint(elements)
@@ -208,22 +216,23 @@ object MsgActions {
             val seqRec = confirmedRec ?: record
             // 登记必须在 forget 之前:确认更新若恰好在"读确认"和登记之间到达,SendTracker 这边漏了,
             // 但管道线程处理它一定在登记之后,updateSeq 能找到条目;反过来下面的二次检查兜住更早到的。
-            entry = MsgIdStore.assign(
+            entry = MsgIdStore.assignForEpoch(
                 msgId,
                 seqRec?.msgSeq ?: 0L,
                 chatType,
                 contact.peerUid ?: "",
                 KernelGate.selfUin(),
                 seqRec?.msgTime ?: (System.currentTimeMillis() / 1000),
-                seqUnconfirmed = confirmedRec == null
-            )
+                seqUnconfirmed = confirmedRec == null,
+                expectedEpoch = epoch
+            ) ?: return Ob.sessionChanged("send_msg")
             if (confirmedRec != null) {
-                MsgIdStore.updateSeq(msgId, confirmedRec.msgSeq)
+                MsgIdStore.updateSeq(msgId, confirmedRec.msgSeq, epoch)
             } else {
-                SendTracker.awaitConfirmed(msgId, 0L)?.let { MsgIdStore.updateSeq(msgId, it.msgSeq) }
+                SendTracker.awaitConfirmed(key, 0L)?.let { MsgIdStore.updateSeq(msgId, it.msgSeq, epoch) }
             }
         } finally {
-            SendTracker.forget(msgId)
+            SendTracker.forget(key)
         }
         val finalEntry = MsgIdStore.byMsgId(msgId) ?: entry
         PicoLog.i("sent msgId=$msgId message_id=" + entry.messageId + " seq=" + finalEntry.msgSeq)
@@ -248,14 +257,14 @@ object MsgActions {
 
     // ---------------- 撤回 / 取回 ----------------
 
-    private fun deleteMsg(p: JSONObject): JSONObject {
-        if (!KernelGate.ready) return Ob.notReady("delete_msg")
+    private fun deleteMsg(p: JSONObject, epoch: Long): JSONObject {
         val msgService = KernelGate.msgService() ?: return Ob.notReady("delete_msg(msgService)")
         val messageId = optIntParam(p, "message_id")
         val entry = MsgIdStore.byMessageId(messageId)
             ?: return Ob.failed(Ob.RC_BAD_PARAM, "未知 message_id: $messageId")
 
         val result = Promise<OpResult>()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("delete_msg")
         try {
             msgService.recallMsg(
                 Contact(entry.chatType, entry.peerUid, ""),
@@ -278,8 +287,7 @@ object MsgActions {
      * 所以这里也接受 `message_id` —— 调用方手里现成就有。两条路最终都落到
      * `getMultiMsg(Contact, rootMsgId, parentMsgId, cb)`。
      */
-    private fun getForwardMsg(p: JSONObject): JSONObject {
-        if (!KernelGate.ready) return Ob.notReady("get_forward_msg")
+    private fun getForwardMsg(p: JSONObject, epoch: Long): JSONObject {
         val msgService = KernelGate.msgService() ?: return Ob.notReady("get_forward_msg(msgService)")
 
         // chatType/peerUid/rootMsgId 是根消息(真实会话里那条)的;parentMsgId 是承载这个转发元素的记录。
@@ -310,6 +318,7 @@ object MsgActions {
         }
 
         val promise = Promise<MsgListResult>()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("get_forward_msg")
         try {
             msgService.getMultiMsg(
                 Contact(chatType, peerUid, ""), msgId, parentMsgId,
@@ -323,6 +332,7 @@ object MsgActions {
 
         val r = promise.await(Config.kernelTimeoutMs)
             ?: return Ob.failed(Ob.RC_TIMEOUT, "内核拉取合并转发超时")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("get_forward_msg")
         if (r.code != 0) {
             return Ob.failed(Ob.RC_KERNEL_ERROR, "内核拒绝: code=" + r.code + " " + r.msg)
         }
@@ -333,17 +343,18 @@ object MsgActions {
         // 内层记录里再出现的转发,登记时继承本次的根消息,父消息则是承载它的那条内层记录
         val root = ForwardStore.Root(chatType, peerUid, msgId)
         for (rec in records) {
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("get_forward_msg")
             // 内层记录的会话字段经常是空的 —— 直接拿它去 downloadRichMedia 就定位不到,
             // 转发里的图片于是永远只能看见文件名。补成承载它的那个会话再往下走。
             if (rec.peerUid.isNullOrEmpty()) {
                 rec.peerUid = peerUid
                 rec.chatType = chatType
             }
-            val uin = if (rec.senderUin > 0) rec.senderUin else UinUidStore.uin(rec.senderUid)
+            val uin = if (rec.senderUin > 0) rec.senderUin else UinUidStore.uin(rec.senderUid, epoch)
             val nick = listOf(rec.sendNickName, rec.sendMemberName, rec.sendRemarkName)
-                .firstOrNull { !it.isNullOrEmpty() } ?: NickStore.of(rec.senderUid)
+                .firstOrNull { !it.isNullOrEmpty() } ?: NickStore.of(rec.senderUid, epoch)
             val segments = ForwardStore.withRoot(root) {
-                MsgCodec.toSegments(rec.elements, rec, inForward = true)
+                MsgCodec.toSegments(rec.elements, rec, inForward = true, expectedEpoch = epoch)
             }
             val content = MsgCodec.formatted(segments)
             nodes.put(
@@ -407,14 +418,15 @@ object MsgActions {
         return o
     }
 
-    private fun getMsg(p: JSONObject): JSONObject {
-        if (!KernelGate.ready) return Ob.notReady("get_msg")
+    private fun getMsg(p: JSONObject, epoch: Long): JSONObject {
         val msgService = KernelGate.msgService() ?: return Ob.notReady("get_msg(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("get_msg")
         val messageId = optIntParam(p, "message_id")
         val entry = MsgIdStore.byMessageId(messageId)
             ?: return Ob.failed(Ob.RC_BAD_PARAM, "未知 message_id: $messageId")
 
         val result = Promise<MsgListResult>()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("get_msg")
         try {
             msgService.getMsgsByMsgId(
                 Contact(entry.chatType, entry.peerUid, ""),
@@ -428,23 +440,30 @@ object MsgActions {
         }
         val res = result.await(Config.kernelTimeoutMs)
             ?: return Ob.failed(Ob.RC_TIMEOUT, "getMsgsByMsgId 超时")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("get_msg")
         if (res.code != 0) {
             return Ob.failed(Ob.RC_KERNEL_ERROR, "内核拒绝: code=" + res.code + " " + res.msg)
         }
-        val rec = res.records?.firstOrNull()
+        val rec = res.records?.firstOrNull { it.msgId == entry.msgId }
             ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "内核没有返回该消息")
-        // 从库里取回的记录带的是确认后的真 seq;顺手纠正发送时登记的占位值(见 MsgIdStore.updateSeq)
-        if (rec.sendStatus == SendTracker.SEND_STATUS_OK && rec.msgSeq != 0L && rec.msgId == entry.msgId) {
-            MsgIdStore.updateSeq(rec.msgId, rec.msgSeq)
+        // 即使无法解码消息段，也可以用已确认的服务端序号纠正发送时的占位值。
+        if (rec.sendStatus == SendTracker.SEND_STATUS_OK) {
+            MsgIdStore.updateSeq(rec.msgId, rec.msgSeq, expectedEpoch = epoch)
         }
-        val body = MsgCodec.toMessageBody(rec)
+        val body = MsgCodec.toMessageBody(rec, epoch)
             ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "该消息无法解码为 OneBot 格式")
+        // 刚发出的图片在实时事件里 url 可能尚未落定，get_msg 回填时再经 get_image
+        // 落成本实例的媒体地址，避免客户端加载失败后切走再切回才恢复。
+        MediaUrlResolver.fillMessage(
+            body,
+            MediaUrlResolver.Budget(9),
+            expectedEpoch = epoch
+        )
         return Ob.ok(body)
     }
 
     /** 主动上报指定会话已读(发送 SsoReadedReport 推进服务端 read_msg_seq)。 */
-    private fun markMsgAsRead(p: JSONObject): JSONObject {
-        if (!KernelGate.ready) return Ob.notReady("mark_msg_as_read")
+    private fun markMsgAsRead(p: JSONObject, epoch: Long, requiredType: Int?): JSONObject {
         val groupId = optLongParam(p, "group_id")
         val userId = optLongParam(p, "user_id")
         val messageId = optIntParam(p, "message_id")
@@ -452,12 +471,14 @@ object MsgActions {
         val chatType: Int
         val peerUid: String
         when {
-            groupId > 0L -> {
+            p.has("group_id") -> {
+                if (groupId <= 0L || requiredType == CHAT_PRIVATE) return Ob.failed(Ob.RC_BAD_PARAM, "group_id 非法")
                 chatType = CHAT_GROUP
                 peerUid = groupId.toString()
             }
-            userId > 0L -> {
-                val uid = UinUidStore.uid(userId)
+            p.has("user_id") -> {
+                if (userId <= 0L || requiredType == CHAT_GROUP) return Ob.failed(Ob.RC_BAD_PARAM, "user_id 非法")
+                val uid = UinUidStore.uid(userId, epoch)
                 if (uid.isEmpty()) {
                     return Ob.failed(Ob.RC_NOT_READY, "拿不到 $userId 的 uid(需要先有一次交互或好友列表同步)")
                 }
@@ -473,7 +494,10 @@ object MsgActions {
             else -> return Ob.failed(Ob.RC_BAD_PARAM, "需要 group_id、user_id 或 message_id")
         }
 
-        val (ok, detail) = ReadReporter.markReadNow(chatType, peerUid)
+        if (requiredType != null && requiredType != chatType) {
+            return Ob.failed(Ob.RC_BAD_PARAM, "消息所属会话与已读接口不一致")
+        }
+        val (ok, detail) = ReadReporter.markReadNow(chatType, peerUid, epoch)
         return if (ok) {
             Ob.ok(JSONObject().put("chat_type", chatType).put("peer_uid", peerUid))
         } else {

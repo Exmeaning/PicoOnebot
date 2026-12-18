@@ -75,14 +75,16 @@ object GroupMemberStore {
     fun feed(groupCode: Long, m: MemberInfo?, expectedEpoch: Long? = null) {
         val uid = m?.uid
         if (m == null || uid.isNullOrEmpty() || groupCode <= 0L) return
-        if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
-        if (m.isDelete) {
-            core.remove(groupCode, uid)
-            return
+        synchronized(core) {
+            if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
+            if (m.isDelete) {
+                core.remove(groupCode, uid)
+                return
+            }
+            core.put(groupCode, uid, roleName(m.role), m.memberSpecialTitle ?: "", System.nanoTime(), m.nick ?: "")
+            val nick = m.nick
+            if (!nick.isNullOrEmpty()) synchronized(nicks) { nicks[uid] = nick }
         }
-        core.put(groupCode, uid, roleName(m.role), m.memberSpecialTitle ?: "", System.nanoTime(), m.nick ?: "")
-        val nick = m.nick
-        if (!nick.isNullOrEmpty()) synchronized(nicks) { nicks[uid] = nick }
     }
 
     /** 群成员资料里见过的 QQ 昵称,只读缓存;没见过返回空串。 */
@@ -96,10 +98,13 @@ object GroupMemberStore {
      *
      * @param senderUin 只用于和群列表里的群主做比对;拿不到传 0。
      */
-    fun resolve(groupCode: Long, senderUid: String?, senderUin: Long): GroupMemberCache.Member? {
+    fun resolve(groupCode: Long, senderUid: String?, senderUin: Long, expectedEpoch: Long): GroupMemberCache.Member? {
         if (groupCode <= 0L || senderUid.isNullOrEmpty()) return null
         val allowLookup = Config.bool("sender_role_lookup", true)
-        val r = core.get(groupCode, senderUid, System.nanoTime(), allowLookup)
+        val r = synchronized(core) {
+            if (!KernelGate.isEpochCurrent(expectedEpoch)) return null
+            core.get(groupCode, senderUid, System.nanoTime(), allowLookup)
+        }
         if (r.scheduled) {
             ensureWorker()
             if (wake.availablePermits() == 0) wake.release()
@@ -141,8 +146,9 @@ object GroupMemberStore {
                 Thread.sleep(DEBOUNCE_MS)
                 wake.drainPermits()
                 while (true) {
+                    val epoch = KernelGate.currentEpoch()
                     val batch = core.takeBatch(BATCH_MAX) ?: break
-                    lookup(batch.first, batch.second)
+                    lookup(batch.first, batch.second, epoch)
                     Thread.sleep(MIN_GAP_MS)
                 }
             } catch (_: InterruptedException) {
@@ -153,10 +159,10 @@ object GroupMemberStore {
         }
     }
 
-    private fun lookup(groupCode: Long, uids: List<String>) {
+    private fun lookup(groupCode: Long, uids: List<String>, epoch: Long) {
         if (uids.isEmpty() || !KernelGate.ready) return
         val svc = KernelGate.groupService() ?: return
-        val epoch = KernelGate.currentEpoch()
+        if (!KernelGate.isEpochCurrent(epoch)) return
         lookupCalls.incrementAndGet()
         lookupUids.addAndGet(uids.size.toLong())
         try {

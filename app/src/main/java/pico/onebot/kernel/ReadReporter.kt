@@ -69,12 +69,13 @@ object ReadReporter {
     }
 
     /** 收到其他人的入站消息时登记待上报计数(不含机器人自身发送的消息)。 */
-    fun onInboundMessage(chatType: Int, peerUid: String) {
+    fun onInboundMessage(chatType: Int, peerUid: String, expectedEpoch: Long) {
         if (chatType != 1 && chatType != 2) return
         if (peerUid.isEmpty() || !Config.autoMarkRead) return
         val nowNs = System.nanoTime()
         var shouldWake = false
         synchronized(lock) {
+            if (!KernelGate.isEpochCurrent(expectedEpoch)) return
             val key = ConvKey(chatType, peerUid)
             val existing = conversations.remove(key)
             val st = existing ?: ConvState()
@@ -118,7 +119,7 @@ object ReadReporter {
     }
 
     /** 手工立即上报指定会话已读(供 `mark_msg_as_read` / `/api/pico/mark_read` 调用)。 */
-    fun markReadNow(chatType: Int, peerUid: String): Pair<Boolean, String> {
+    fun markReadNow(chatType: Int, peerUid: String, expectedEpoch: Long = KernelGate.currentEpoch()): Pair<Boolean, String> {
         if (chatType != 1 && chatType != 2) return false to "unsupported chatType: $chatType"
         if (peerUid.isEmpty()) return false to "peerUid is empty"
         if (!KernelGate.ready) return false to "kernel not ready (${KernelGate.state})"
@@ -131,6 +132,7 @@ object ReadReporter {
         val snapSeq: Long
         val hadEntry: Boolean
         synchronized(lock) {
+            if (!KernelGate.isEpochCurrent(expectedEpoch)) return false to "kernel not ready (session changed)"
             pruneWindowLocked(manualSendTimestamps, nowNs)
             if (manualSendTimestamps.size >= manualCap) {
                 return false to "manual read report rate limit exceeded ($manualCap/min)"

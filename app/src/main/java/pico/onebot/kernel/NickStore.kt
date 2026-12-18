@@ -38,10 +38,9 @@ object NickStore {
         PicoLog.d("nick store reset")
     }
 
-    fun of(uid: String?): String {
-        if (uid.isNullOrEmpty()) return ""
+    fun of(uid: String?, epoch: Long = KernelGate.currentEpoch()): String {
+        if (uid.isNullOrEmpty() || !KernelGate.isEpochCurrent(epoch)) return ""
         val nowNs = System.nanoTime()
-        val epoch = KernelGate.currentEpoch()
         synchronized(cache) {
             cache[uid]?.let {
                 hits.incrementAndGet()

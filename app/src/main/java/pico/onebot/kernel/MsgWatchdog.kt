@@ -64,10 +64,11 @@ object MsgWatchdog {
     }
 
     /** 收到非自发入站消息时打点,并立即复位本轮静默退避。 */
-    fun onInboundMessage(chatType: Int, peerUid: String, msgSeq: Long) {
+    fun onInboundMessage(chatType: Int, peerUid: String, msgSeq: Long, expectedEpoch: Long) {
         val nowWall = System.currentTimeMillis()
         val nowNs = System.nanoTime()
         synchronized(lock) {
+            if (!KernelGate.isEpochCurrent(expectedEpoch)) return
             lastRecvAtWall = nowWall
             lastRecvAtNs = nowNs
             hasReceivedAnyInSession = true

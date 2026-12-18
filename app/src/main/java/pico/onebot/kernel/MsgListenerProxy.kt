@@ -24,20 +24,20 @@ object MsgListenerProxy {
     private var proxy: IKernelMsgListener? = null
 
     /** @return listenerId,0 表示失败。 */
-    fun register(msgService: IKernelMsgService): Long {
+    fun register(msgService: IKernelMsgService, epoch: Long): Long {
         return try {
-            val p = proxy ?: create().also { proxy = it }
-            val id = msgService.addKernelMsgListener(p)
-            id
+            // 旧监听器被移除后仍可能收到在途回调。每次注册都绑定自己的会话代际。
+            val p = create(epoch).also { proxy = it }
+            msgService.addKernelMsgListener(p)
         } catch (t: Throwable) {
             PicoLog.e("addKernelMsgListener failed", t)
             0L
         }
     }
 
-    private fun create(): IKernelMsgListener {
+    private fun create(epoch: Long): IKernelMsgListener {
         val iface = IKernelMsgListener::class.java
-        return Proxy.newProxyInstance(iface.classLoader, arrayOf(iface), Handler()) as IKernelMsgListener
+        return Proxy.newProxyInstance(iface.classLoader, arrayOf(iface), Handler(epoch)) as IKernelMsgListener
     }
 
     fun callStats(): Map<String, Long> {
@@ -46,7 +46,7 @@ object MsgListenerProxy {
         return out
     }
 
-    private class Handler : InvocationHandler {
+    private class Handler(private val epoch: Long) : InvocationHandler {
 
         override fun invoke(proxy: Any, method: Method, args: Array<out Any?>?): Any? {
             val name = method.name
@@ -55,6 +55,7 @@ object MsgListenerProxy {
                 "hashCode" -> return System.identityHashCode(proxy)
                 "equals" -> return proxy === args?.getOrNull(0)
             }
+            if (!KernelGate.isEpochCurrent(epoch)) return defaultValue(method.returnType)
             callCounts.getOrPut(name) { AtomicLong() }.incrementAndGet()
             try {
                 dispatch(name, args)
@@ -68,22 +69,22 @@ object MsgListenerProxy {
         private fun dispatch(name: String, args: Array<out Any?>?) {
             when (name) {
                 "onRecvMsg", "onMsgInfoListAdd", "onRecvOnlineFileMsg", "onFileMsgCome" ->
-                    records(args)?.let { MsgPipeline.onIncoming(name, it) }
+                    records(args)?.let { MsgPipeline.onIncoming(name, it, epoch) }
 
                 "onMsgInfoListUpdate" ->
-                    records(args)?.let { MsgPipeline.onUpdate(it) }
+                    records(args)?.let { MsgPipeline.onUpdate(it, epoch) }
 
                 "onAddSendMsg" ->
-                    (args?.getOrNull(0) as? MsgRecord)?.let { MsgPipeline.onSelfSent(it) }
+                    (args?.getOrNull(0) as? MsgRecord)?.let { MsgPipeline.onSelfSent(it, epoch) }
 
                 "onKickedOffLine" ->
-                    KernelGate.onSessionLost("onKickedOffLine")
+                    KernelGate.onSessionLost("onKickedOffLine", epoch)
 
                 "onRecvSysMsg" ->
                     MsgPipeline.onSysMsg(args?.getOrNull(0))
 
                 "onRichMediaDownloadComplete" ->
-                    pico.onebot.media.MediaDownloader.onComplete(args?.getOrNull(0))
+                    pico.onebot.media.MediaDownloader.onComplete(args?.getOrNull(0), epoch)
 
                 // onSendMsgError(msgId, Contact, errType, errMsg):唯一能识破
                 // "回调回 0 但其实没发出去"的通道
@@ -91,7 +92,8 @@ object MsgListenerProxy {
                     args?.getOrNull(0) as? Long ?: 0L,
                     args?.getOrNull(1),
                     args?.getOrNull(2) as? Int ?: 0,
-                    args?.getOrNull(3) as? String ?: ""
+                    args?.getOrNull(3) as? String ?: "",
+                    epoch
                 )
 
                 "onNtMsgSyncStart", "onNtMsgSyncEnd", "onNtFirstViewMsgSyncEnd" ->

@@ -128,7 +128,7 @@ object ContactStore {
         for (v in m.values) {
             if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
             val mi = v as? MemberInfo ?: continue
-            UinUidStore.feed(mi.uid, mi.uin)
+            UinUidStore.feed(mi.uid, mi.uin, expectedEpoch = expectedEpoch)
             NickStore.feedIfAbsent(mi.uid, if (!mi.cardName.isNullOrEmpty()) mi.cardName else mi.nick, expectedEpoch)
             GroupMemberStore.feed(groupCode, mi, expectedEpoch)
         }
@@ -283,10 +283,11 @@ object ContactStore {
      * 好友列表。先拿 uid 清单(同步缓存 → 不行再走 V2 异步),
      * 再用同步批量接口补昵称/备注/QQ 号 —— 这三个都是读本地库,不走网络。
      */
-    fun friends(refresh: Boolean): List<Friend> {
-        val epoch = KernelGate.currentEpoch()
+    fun friends(refresh: Boolean, epoch: Long = KernelGate.currentEpoch()): List<Friend> {
+        if (!KernelGate.isEpochCurrent(epoch)) return emptyList()
         val buddy = KernelGate.buddyService()
             ?: return if (KernelGate.isEpochCurrent(epoch)) buddyRich.values.sortedBy { it.uin } else emptyList()
+        if (!KernelGate.isEpochCurrent(epoch)) return emptyList()
         var uids = if (refresh) emptyList() else uidsFromCache(buddy)
         if (uids.isEmpty()) uids = uidsFromV2(buddy, refresh)
         if (uids.isEmpty()) uids = uidsFromCache(buddy)
@@ -311,9 +312,9 @@ object ContactStore {
                 val rich = buddyRich[uid]
                 val nick = nicks[uid]?.takeIf { it.isNotEmpty() } ?: rich?.nick ?: ""
                 val remark = remarks[uid]?.takeIf { it.isNotEmpty() } ?: rich?.remark ?: ""
-                val uin = (uins[uid] ?: 0L).takeIf { it > 0 } ?: rich?.uin ?: UinUidStore.uin(uid)
+                val uin = (uins[uid] ?: 0L).takeIf { it > 0 } ?: rich?.uin ?: UinUidStore.uin(uid, epoch)
                 if (!KernelGate.isEpochCurrent(epoch)) return emptyList()
-                if (uin > 0) UinUidStore.feed(uid, uin)
+                if (uin > 0) UinUidStore.feed(uid, uin, expectedEpoch = epoch)
                 if (nick.isNotEmpty() || remark.isNotEmpty()) {
                     NickStore.feed(uid, if (remark.isNotEmpty()) remark else nick, epoch)
                 }

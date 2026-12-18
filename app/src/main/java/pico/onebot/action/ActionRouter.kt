@@ -2,6 +2,7 @@ package pico.onebot.action
 
 import org.json.JSONObject
 import pico.onebot.core.PicoLog
+import pico.onebot.kernel.KernelGate
 import pico.onebot.proto.Ob
 
 /**
@@ -19,6 +20,16 @@ object ActionRouter {
 
     fun register(name: String, handler: Handler) {
         handlers[name] = handler
+    }
+
+    /** 一次请求始终使用入口时的账号代际，覆盖所有返回分支，包括缓存兜底。 */
+    internal fun registerSession(name: String, handle: (JSONObject, Long) -> JSONObject) {
+        register(name) { params ->
+            val epoch = KernelGate.currentEpoch()
+            if (!KernelGate.ready || !KernelGate.isEpochCurrent(epoch)) return@register Ob.notReady(name)
+            val result = handle(params, epoch)
+            if (KernelGate.isEpochCurrent(epoch)) result else Ob.sessionChanged(name)
+        }
     }
 
     fun has(action: String): Boolean = handlers.containsKey(canonical(action))

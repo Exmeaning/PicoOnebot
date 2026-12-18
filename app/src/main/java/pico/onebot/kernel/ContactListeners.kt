@@ -1,6 +1,7 @@
 package pico.onebot.kernel
 
 import com.tencent.qqnt.kernel.nativeinterface.IKernelBuddyListener
+import com.tencent.qqnt.kernel.nativeinterface.GroupBulletin
 import com.tencent.qqnt.kernel.nativeinterface.IKernelGroupListener
 import com.tencent.qqnt.kernel.nativeinterface.IQQNTWrapperSession
 import pico.onebot.core.PicoLog
@@ -169,6 +170,13 @@ object ContactListeners {
             // onMemberInfoChange(groupCode, DataSource, HashMap<uid, MemberInfo>)
             "onMemberInfoChange" ->
                 ContactStore.onMemberInfoChange((args?.getOrNull(0) as? Long) ?: 0L, args?.getOrNull(2), expectedEpoch)
+
+            "onGroupBulletinChange" ->
+                ExtraKernelStore.onGroupBulletinChange(
+                    expectedEpoch,
+                    args?.getOrNull(0) as? Long ?: 0L,
+                    args?.getOrNull(1) as? GroupBulletin
+                )
         }
     }
 
