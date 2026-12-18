@@ -68,13 +68,15 @@ object MsgActions {
     }
 
     private fun optLongParam(p: JSONObject, key: String): Long {
-        if (p.isNull(key)) return 0L
-        return MsgCodec.optNonNullString(p, key).trim().toLongOrNull() ?: p.optLong(key, 0L)
+        if (!p.has(key) || p.isNull(key)) return 0L
+        return JsonParamRules.strictLong(p.opt(key)) ?: 0L
     }
 
     private fun optIntParam(p: JSONObject, key: String): Int {
-        if (p.isNull(key)) return 0
-        return MsgCodec.optNonNullString(p, key).trim().toIntOrNull() ?: p.optInt(key, 0)
+        if (!p.has(key) || p.isNull(key)) return 0
+        val value = JsonParamRules.strictLong(p.opt(key)) ?: return 0
+        if (value < Int.MIN_VALUE.toLong() || value > Int.MAX_VALUE.toLong()) return 0
+        return value.toInt()
     }
 
     // ---------------- 发送 ----------------
