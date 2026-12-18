@@ -1,7 +1,9 @@
 package pico.onebot.msg
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -50,5 +52,32 @@ class MsgIdStoreSeqTest {
         MsgIdStore.updateSeq(base + 2, 901L)
         assertEquals(a.messageId, MsgIdStore.bySeq(2, peer, 900L)?.messageId)
         assertEquals(c0.messageId, MsgIdStore.bySeq(2, peer, 901L)?.messageId)
+    }
+
+    @Test
+    fun placeholderSeqIsNotConfirmedUntilServerUpdate() {
+        val base = 9_400_000_000_000L
+        val peer = "u_seqtest_" + System.nanoTime()
+        val pending = MsgIdStore.assign(base + 1, 123L, 2, peer, 1L, 1L, seqUnconfirmed = true)
+        assertFalse(pending.seqConfirmed)
+        assertTrue(MsgIdStore.updateSeq(base + 1, 124L))
+        val confirmed = MsgIdStore.byMsgId(base + 1)!!
+        assertTrue(confirmed.seqConfirmed)
+        assertEquals(124L, confirmed.msgSeq)
+        // 收到别人的消息直接带真 seq，应立即可用于按 seq 回应。
+        val incoming = MsgIdStore.assign(base + 2, 125L, 2, peer, 2L, 1L)
+        assertTrue(incoming.seqConfirmed)
+    }
+
+    @Test
+    fun confirmingSameSeqStillMarksItConfirmed() {
+        val base = 9_500_000_000_000L
+        val peer = "u_seqtest_" + System.nanoTime()
+        val pending = MsgIdStore.assign(base + 1, 456L, 2, peer, 1L, 1L, seqUnconfirmed = true)
+        assertFalse(pending.seqConfirmed)
+        assertTrue(MsgIdStore.updateSeq(base + 1, 456L))
+        assertTrue(MsgIdStore.byMsgId(base + 1)!!.seqConfirmed)
+        // 已确认且 seq 未变时无需再写盘。
+        assertFalse(MsgIdStore.updateSeq(base + 1, 456L))
     }
 }

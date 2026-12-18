@@ -173,6 +173,7 @@ object ContactListeners {
 
             "onGroupBulletinChange" ->
                 ExtraKernelStore.onGroupBulletinChange(
+                    expectedEpoch,
                     args?.getOrNull(0) as? Long ?: 0L,
                     args?.getOrNull(1) as? GroupBulletin
                 )

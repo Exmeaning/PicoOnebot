@@ -24,7 +24,9 @@ object MsgIdStore {
         val chatType: Int,
         val peerUid: String,
         val senderUin: Long,
-        val time: Long
+        val time: Long,
+        /** msgSeq 是否已由服务端确认（发送时的占位 seq 不能用于回应等按 seq 定位的操作）。 */
+        val seqConfirmed: Boolean = true
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("message_id", messageId)
@@ -34,6 +36,7 @@ object MsgIdStore {
             .put("peer_uid", peerUid)
             .put("sender_uin", senderUin)
             .put("time", time)
+            .put("seq_confirmed", seqConfirmed)
     }
 
     private class SaveSnap(
@@ -226,7 +229,8 @@ object MsgIdStore {
                         o.optInt("chat_type"),
                         peerUid,
                         o.optLong("sender_uin"),
-                        o.optLong("time")
+                        o.optLong("time"),
+                        o.optBoolean("seq_confirmed", true)
                     )
                 )
             }
@@ -259,11 +263,13 @@ object MsgIdStore {
                 val newPeerUid = if (existing.peerUid.isEmpty() && peerUid.isNotEmpty()) peerUid else existing.peerUid
                 val newSenderUin = if (existing.senderUin == 0L && senderUin != 0L) senderUin else existing.senderUin
                 val newTime = if (existing.time == 0L && time != 0L) time else existing.time
+                val newConfirmed = existing.seqConfirmed || (!seqUnconfirmed && msgSeq != 0L)
                 if (newSeq == existing.msgSeq &&
                     newChatType == existing.chatType &&
                     newPeerUid == existing.peerUid &&
                     newSenderUin == existing.senderUin &&
-                    newTime == existing.time
+                    newTime == existing.time &&
+                    newConfirmed == existing.seqConfirmed
                 ) {
                     return existing
                 }
@@ -274,7 +280,8 @@ object MsgIdStore {
                     newChatType,
                     newPeerUid,
                     newSenderUin,
-                    newTime
+                    newTime,
+                    newConfirmed
                 )
                 byMessageId[updated.messageId] = updated
                 byMsgId[updated.msgId] = updated
@@ -289,7 +296,10 @@ object MsgIdStore {
                 return updated
             }
         }
-        val e = Entry(nextId(), msgId, msgSeq, chatType, peerUid, senderUin, time)
+        val e = Entry(
+            nextId(), msgId, msgSeq, chatType, peerUid, senderUin, time,
+            seqConfirmed = !seqUnconfirmed && msgSeq != 0L
+        )
         put(e, seqIfAbsent = seqUnconfirmed)
         markDirtyLocked()
         return e
@@ -307,19 +317,20 @@ object MsgIdStore {
     fun updateSeq(msgId: Long, msgSeq: Long): Boolean {
         if (msgId == 0L || msgSeq == 0L) return false
         val existing = byMsgId[msgId] ?: return false
-        if (existing.msgSeq == msgSeq) return false
+        if (existing.msgSeq == msgSeq && existing.seqConfirmed) return false
         val updated = Entry(
             existing.messageId,
             existing.msgId,
-            msgSeq,
+            if (msgSeq != 0L) msgSeq else existing.msgSeq,
             existing.chatType,
             existing.peerUid,
             existing.senderUin,
-            existing.time
+            existing.time,
+            true
         )
         byMessageId[updated.messageId] = updated
         byMsgId[updated.msgId] = updated
-        if (existing.msgSeq != 0L) {
+        if (existing.msgSeq != 0L && existing.msgSeq != updated.msgSeq) {
             val oldSk = seqKey(existing.chatType, existing.peerUid, existing.msgSeq)
             if (bySeq[oldSk] === existing) bySeq.remove(oldSk)
         }

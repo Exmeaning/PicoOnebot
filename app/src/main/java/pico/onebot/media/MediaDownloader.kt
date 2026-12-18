@@ -57,7 +57,8 @@ object MediaDownloader {
         msgId: Long,
         elementId: Long,
         existing: String?,
-        thumb: Boolean = false
+        thumb: Boolean = false,
+        timeoutMs: Long = Config.kernelTimeoutMs
     ): File {
         if (!existing.isNullOrEmpty()) {
             val f = File(existing)
@@ -112,7 +113,7 @@ object MediaDownloader {
             }
 
             val path = try {
-                promise.await(Config.kernelTimeoutMs)
+                promise.await(timeoutMs)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 failed.incrementAndGet()

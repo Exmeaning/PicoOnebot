@@ -35,7 +35,7 @@ object MediaActions {
         ActionRouter.register("get_media") { p -> fetch(p, "media") }
     }
 
-    private fun viaUrl(ref: MediaRefStore.Ref, kind: String, why: String): File? {
+    private fun viaUrl(ref: MediaRefStore.Ref, kind: String, why: String, timeoutMs: Long): File? {
         // 直链来自收到的消息内容,登记时已按腾讯媒体 CDN 白名单过滤;这里再挡一次,
         // 防止以后别的登记路径漏了过滤,让伪造的直链经 get_image 去请求内网地址
         if (!pico.onebot.msg.CodecRules.isTrustedMediaUrl(ref.url)) {
@@ -44,7 +44,7 @@ object MediaActions {
         }
         val f = try {
             // 严格模式:跳转后的每一跳也得是腾讯媒体 CDN,且不许解析到内网
-            MediaFiles.resolve(ref.url, ref.fileName, trustedMediaOnly = true)
+            MediaFiles.resolve(ref.url, ref.fileName, trustedMediaOnly = true, timeoutMs = timeoutMs)
         } catch (t: Throwable) {
             PicoLog.w("url download failed for " + ref.fileName, t)
             null
@@ -88,13 +88,27 @@ object MediaActions {
         val thumb = p.optBoolean("thumb", false)
         var kernelErr = ""
         var f: File? = null
+        // get_image 内部回填（历史/ get_msg）可以带 _timeout_ms 限制整次调用的总预算。
+        // 普通客户端调用不带该参数，行为仍是原来的 30s 内核超时 + 300s 直链下载。
+        val budgetMs = p.optLong("_timeout_ms", 0L).coerceAtLeast(0L)
+        val deadlineNs = if (budgetMs > 0L) {
+            System.nanoTime() + budgetMs.coerceAtMost(10L * 60L * 1000L) * 1_000_000L
+        } else {
+            null
+        }
+        fun remainingMs(defaultMs: Long): Long {
+            val deadline = deadlineNs ?: return defaultMs
+            val leftNs = deadline - System.nanoTime()
+            return if (leftNs <= 0L) 0L else (leftNs + 999_999L) / 1_000_000L
+        }
 
         // 合并转发内部的媒体走不通内核下载(内层 msgId 不是会话里的真实消息,永不回调),
         // 但消息里带的那条 rkey 直链是能下到原文件的 —— 实测 md5 与原件一致。
         // 所以这类媒体有直链时**先**走直链:以前是先等内核下载超时再回退,每张图白等一整个超时。
         val urlFirst = ref.inForward && ref.url.isNotEmpty()
         if (urlFirst) {
-            f = viaUrl(ref, kind, "直链优先")
+            val timeout = remainingMs(Config.mediaDownloadTimeoutMs)
+            if (timeout > 0L) f = viaUrl(ref, kind, "直链优先", timeout)
             if (!KernelGate.isEpochCurrent(epoch)) {
                 return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
             }
@@ -102,9 +116,15 @@ object MediaActions {
 
         if (f == null) {
             f = try {
-                MediaDownloader.fetch(
-                    ref.chatType, ref.peerUid, ref.msgId, ref.elementId, ref.localPath, thumb
-                )
+                val timeout = remainingMs(Config.kernelTimeoutMs)
+                if (timeout <= 0L) {
+                    kernelErr = "媒体回填预算已用完"
+                    null
+                } else {
+                    MediaDownloader.fetch(
+                        ref.chatType, ref.peerUid, ref.msgId, ref.elementId, ref.localPath, thumb, timeout
+                    )
+                }
             } catch (t: Throwable) {
                 kernelErr = t.message ?: t.javaClass.simpleName
                 null
@@ -116,7 +136,8 @@ object MediaActions {
 
         // 其余媒体保持原来的顺序:内核下载为主,失败了才用直链兜底。
         if (f == null && !urlFirst && ref.url.isNotEmpty()) {
-            f = viaUrl(ref, kind, "直链回退")
+            val timeout = remainingMs(Config.mediaDownloadTimeoutMs)
+            if (timeout > 0L) f = viaUrl(ref, kind, "直链回退", timeout)
         }
         if (!KernelGate.isEpochCurrent(epoch)) {
             return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")

@@ -405,6 +405,7 @@ object KernelGate {
             SendTracker.reset()
             ReadReporter.reset()
             MsgWatchdog.reset()
+            ExtraKernelStore.reset()
             pico.onebot.msg.MsgIdStore.onSessionLost()
             pico.onebot.media.MediaRefStore.reset()
             pico.onebot.msg.ForwardStore.reset()

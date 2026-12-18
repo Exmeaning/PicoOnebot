@@ -773,6 +773,9 @@ object MsgCodec {
         } else {
             body.put("message_type", "private")
                 .put("sub_type", "friend")
+            // 与会话对端无关的字段仍由 user_id 表示发送者；私聊单独给 peer_id，
+            // 这样自发消息在 message/message_sent/history/get_msg 里发送者始终一致。
+            if (peerUin > 0L) body.put("peer_id", peerUin)
         }
 
         // 记录里没有发送者的群内角色和昵称,只能查缓存。**这里不等内核**:没命中就先按 member 发,

@@ -4,6 +4,7 @@ import com.tencent.qqnt.kernel.nativeinterface.*
 import com.tencent.qqnt.kernelpublic.nativeinterface.Contact
 import org.json.JSONArray
 import org.json.JSONObject
+import pico.onebot.core.CoalescingWaiters
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
 import pico.onebot.core.Promise
@@ -99,6 +100,8 @@ object ExtraActions {
         val label = if (group) "get_group_msg_history" else "get_friend_msg_history"
         if (!KernelGate.ready) return Ob.notReady(label)
         val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
+        val epoch = KernelGate.currentEpoch()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
         val count = num(p, "count", 20L).coerceIn(1L, 100L).toInt()
 
         val groupId = num(p, "group_id", 0L)
@@ -120,6 +123,7 @@ object ExtraActions {
         val messageId = num(p, "message_id", 0L)
         var anchorSeq = num(p, "message_seq", 0L)
         if (anchorSeq <= 0L && messageId != 0L) {
+            if (messageId !in 1L..Int.MAX_VALUE.toLong()) return bad("message_id 超出范围")
             val entry = MsgIdStore.byMessageId(messageId.toInt())
             if (entry == null) return bad("未知 message_id: $messageId")
             anchorSeq = entry.msgSeq
@@ -142,6 +146,9 @@ object ExtraActions {
             }
         }
 
+        if (!KernelGate.isEpochCurrent(epoch)) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 会话已切换，旧历史结果已丢弃")
+        }
         kernelError(label, result)?.let { return it }
         val records = result?.value ?: ArrayList()
         // getMsgsBySeqAndCount(queryOrder=true) 会把锚点自己也算在返回里；
@@ -150,16 +157,29 @@ object ExtraActions {
         val sorted = older.sortedWith(compareBy<MsgRecord> { it.msgSeq }.thenBy { it.msgTime })
         val messages = JSONArray()
         for (rec in sorted) {
+            // toMessageBody 会把回复引用的消息登记进 MsgIdStore；必须在写缓存前
+            // 再确认当前仍是发起请求时的账号代际，不能把迟到回调写进新账号。
+            if (!KernelGate.isEpochCurrent(epoch)) {
+                return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 会话已切换，旧历史结果已丢弃")
+            }
             val body = MsgCodec.toMessageBody(rec) ?: continue
+            if (!KernelGate.isEpochCurrent(epoch)) {
+                return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 会话已切换，旧历史结果已丢弃")
+            }
             if (!group && peerUin > 0L) {
-                // Stapxs 的 Lagrange 映射用 message_info.private_id = user_id 过滤当前会话；
-                // 好友历史的顶层 user_id 统一填会话对端，实际发送者仍在 sender.user_id 里。
-                body.put("user_id", peerUin)
-                body.put("target_id", peerUin)
+                // user_id 始终是发送者（与实时事件、get_msg 一致）；会话对端由
+                // MsgCodec 为私聊消息统一补的 peer_id 标识。只有自发消息额外写
+                // target_id，和 message_sent 事件的语义保持一致。
+                if (body.optLong("user_id", 0L) == KernelGate.selfUin() && KernelGate.selfUin() > 0L) {
+                    body.put("target_id", peerUin)
+                }
             }
             messages.put(body)
         }
-        fillHistoryImageUrls(messages)
+        fillHistoryImageUrls(messages, epoch)
+        if (!KernelGate.isEpochCurrent(epoch)) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 会话已切换，旧历史结果已丢弃")
+        }
         return Ob.ok(JSONObject().put("messages", messages))
     }
 
@@ -169,12 +189,16 @@ object ExtraActions {
      * 浏览器显示“加载图片失败”。所以历史页的图片统一经 get_image 落地，换成本实例的
      * /media/<token> 地址；失败时保留原 url 作为兜底。
      */
-    private fun fillHistoryImageUrls(messages: JSONArray) {
+    private fun fillHistoryImageUrls(messages: JSONArray, epoch: Long) {
         val budget = MediaUrlResolver.Budget(24)
         var resolved = 0
         for (i in 0 until messages.length()) {
             val body = messages.optJSONObject(i) ?: continue
-            resolved += MediaUrlResolver.fillMessage(body, budget)
+            resolved += MediaUrlResolver.fillMessage(
+                body,
+                budget,
+                stillValid = { KernelGate.isEpochCurrent(epoch) }
+            )
         }
         if (resolved > 0) PicoLog.d("history image urls filled: $resolved")
     }
@@ -186,19 +210,34 @@ object ExtraActions {
         val svc = KernelGate.groupService() ?: return Ob.notReady("_get_group_notice(groupService)")
         val groupId = num(p, "group_id", 0L)
         if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val epoch = KernelGate.currentEpoch()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("_get_group_notice")
 
-        val waiter = ExtraKernelStore.expectBulletinChange(groupId)
-        try {
-            svc.getGroupBulletin(groupId, IOperateCallback { code, msg ->
-                if (code != 0) PicoLog.w("getGroupBulletin request failed: $code $msg")
-            })
-        } catch (t: Throwable) {
-            ExtraKernelStore.cancelBulletinChange(groupId, waiter)
-            return Ob.failed(Ob.RC_KERNEL_ERROR, "getGroupBulletin 抛异常: ${t.message}")
+        val outcome = ExtraKernelStore.awaitBulletin(groupId, epoch) { fail ->
+            try {
+                svc.getGroupBulletin(groupId, IOperateCallback { code, msg ->
+                    if (code != 0) fail(code, msg)
+                })
+            } catch (t: Throwable) {
+                fail(-1, "getGroupBulletin 抛异常: " + (t.message ?: t.javaClass.simpleName))
+            }
         }
-        val result = waiter.await(Config.kernelTimeoutMs)
-        ExtraKernelStore.cancelBulletinChange(groupId, waiter)
-        if (result == null) return Ob.failed(Ob.RC_TIMEOUT, "getGroupBulletin 超时")
+        val result = when (outcome) {
+            null -> return Ob.failed(Ob.RC_TIMEOUT, "getGroupBulletin 超时")
+            is CoalescingWaiters.Outcome.Cancelled ->
+                return Ob.failed(Ob.RC_KERNEL_ERROR, "getGroupBulletin: 会话已切换，旧结果已丢弃")
+            is CoalescingWaiters.Outcome.Failed ->
+                return Ob.failed(
+                    Ob.RC_KERNEL_ERROR,
+                    "getGroupBulletin 失败(${outcome.code}): ${outcome.message}"
+                )
+            is CoalescingWaiters.Outcome.Success -> {
+                if (!KernelGate.isEpochCurrent(epoch)) {
+                    return Ob.failed(Ob.RC_KERNEL_ERROR, "getGroupBulletin: 会话已切换，旧结果已丢弃")
+                }
+                outcome.value
+            }
+        }
 
         val feeds = JSONArray()
         for (feed in result.feedsRecords ?: ArrayList()) {
@@ -265,7 +304,9 @@ object ExtraActions {
     private fun setSignature(p: JSONObject): JSONObject {
         if (!KernelGate.ready) return Ob.notReady("set_signature")
         val svc = KernelGate.profileService() ?: return Ob.notReady("set_signature(profileService)")
-        val signature = str(p, "signature")
+        // 参数缺失不能等同于空字符串："" 是明确清空签名，缺失则是非法请求。
+        if (!p.has("signature") || p.isNull("signature")) return bad("signature 缺失")
+        val signature = p.optString("signature", "")
         val result = awaitKernel<Unit> { promise ->
             svc.setLongNick(signature, IOperateCallback { code, msg ->
                 promise.resolve(KernelResult(code, msg, null))
@@ -365,13 +406,18 @@ object ExtraActions {
         val svc = KernelGate.groupService() ?: return Ob.notReady("set_group_ban(groupService)")
         val groupId = num(p, "group_id", 0L)
         val userId = num(p, "user_id", 0L)
-        val duration = num(p, "duration", 0L).coerceAtLeast(0L)
         if (groupId <= 0L || userId <= 0L) return bad("group_id/user_id 缺失或非法")
+        val durationPresent = p.has("duration")
+        val duration = GroupBanRules.resolve(
+            durationPresent,
+            if (durationPresent) p.opt("duration") else null
+        ) ?: return bad("duration 非法（应为 0..${Int.MAX_VALUE} 的整数秒；缺省为 1800）")
         val uid = uidForUser(userId)
         if (uid.isEmpty()) return Ob.failed(Ob.RC_NOT_READY, "拿不到 $userId 的 uid")
         val member = GroupMemberShutUpInfo()
         member.uid = uid
-        member.timeStamp = duration.toInt()
+        // 内核 GroupMemberShutUpInfo.timeStamp 单位是秒时长，0 表示解除禁言。
+        member.timeStamp = duration
         val members = ArrayList<GroupMemberShutUpInfo>()
         members.add(member)
         val result = awaitKernel<Unit> { promise ->
@@ -421,6 +467,18 @@ object ExtraActions {
             )
         }
         kernelError("set_group_kick", result)?.let { return it }
+        // 内核可能 code=0 但 list 里返回目标成员失败；不能把这种情况报成功。
+        val memberResults = result?.value
+        if (!memberResults.isNullOrEmpty()) {
+            val target = memberResults.firstOrNull { it.uid == uid }
+                ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "set_group_kick: 内核未返回目标成员执行结果")
+            if (target.result != 0) {
+                return Ob.failed(
+                    Ob.RC_KERNEL_ERROR,
+                    "set_group_kick: 目标成员执行失败(result=${target.result})"
+                )
+            }
+        }
         return Ob.ok()
     }
 
@@ -429,6 +487,9 @@ object ExtraActions {
         val svc = KernelGate.groupService() ?: return Ob.notReady("set_group_leave(groupService)")
         val groupId = num(p, "group_id", 0L)
         if (groupId <= 0L) return bad("group_id 缺失或非法")
+        if (p.optBoolean("is_dismiss", false)) {
+            return Ob.failed(Ob.RC_UNSUPPORTED, "set_group_leave: 当前版本不支持解散群(is_dismiss=true)")
+        }
         val result = awaitKernel<Unit> { promise ->
             svc.quitGroup(groupId, IOperateCallback { code, msg ->
                 promise.resolve(KernelResult(code, msg, null))
@@ -457,9 +518,24 @@ object ExtraActions {
         if (!KernelGate.ready) return Ob.notReady(label)
         val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
         val messageId = num(p, "message_id", 0L)
-        if (messageId == 0L) return bad("message_id 缺失或非法")
+        if (messageId < 1L || messageId > Int.MAX_VALUE.toLong()) return bad("message_id 缺失或超出 int32 范围")
         val entry = MsgIdStore.byMessageId(messageId.toInt())
             ?: return Ob.failed(Ob.RC_BAD_PARAM, "未知 message_id: $messageId")
+        // 自发消息刚发出时，msgSeq 可能是与更早消息撞号的占位值；等服务端确认后再回应，
+        // 否则 setMsgEmojiLikes 会顺着占位 seq 回应到上一条真实消息。
+        if (!entry.seqConfirmed || entry.msgSeq <= 0L) {
+            return Ob.failed(Ob.RC_NOT_READY, "消息序号尚未由服务端确认，暂不能回应")
+        }
+        if (p.has("group_id") && !p.isNull("group_id")) {
+            val suppliedGroup = num(p, "group_id", 0L)
+            if (suppliedGroup <= 0L) return bad("group_id 非法")
+            if (entry.chatType != CHAT_GROUP || entry.peerUid != suppliedGroup.toString()) {
+                return bad("group_id 与消息所属会话不一致")
+            }
+        }
+        if (label == "set_group_reaction" && entry.chatType != CHAT_GROUP) {
+            return bad("set_group_reaction 只能用于群消息")
+        }
         val emojiId = str(p, "emoji_id").ifEmpty { str(p, "code") }
         if (emojiId.isEmpty()) return bad("emoji_id 缺失或非法")
         val emojiType = num(p, "emoji_type", 1L)

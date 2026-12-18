@@ -161,14 +161,19 @@ object MediaFiles {
      *   只校验首个 URL 不够 —— 白名单主机上哪怕有一个开放跳转,跳转后照样能打到宿主机或别的容器。
      *   上游主动给的 http 媒体地址保持 false,内网图床部署不受影响。
      */
-    fun resolve(spec: String?, hintName: String = "", trustedMediaOnly: Boolean = false): File {
+    fun resolve(
+        spec: String?,
+        hintName: String = "",
+        trustedMediaOnly: Boolean = false,
+        timeoutMs: Long = Config.mediaDownloadTimeoutMs
+    ): File {
         val s = (spec ?: "").trim()
         if (s.isEmpty()) throw ResolveError("file 参数为空")
         resolved.incrementAndGet()
         return when {
             s.startsWith("base64://", ignoreCase = true) -> fromBase64(s.substring(9), hintName)
             s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true) ->
-                fromUrl(s, hintName, trustedMediaOnly)
+                fromUrl(s, hintName, trustedMediaOnly, timeoutMs)
             s.startsWith("file://", ignoreCase = true) -> localOrDie(parseFileUri(s))
             else -> localOrDie(File(s))
         }
@@ -420,9 +425,14 @@ object MediaFiles {
         }
     }
 
-    private fun fromUrl(url: String, hintName: String, trustedMediaOnly: Boolean = false): File {
+    private fun fromUrl(
+        url: String,
+        hintName: String,
+        trustedMediaOnly: Boolean = false,
+        timeoutMs: Long = Config.mediaDownloadTimeoutMs
+    ): File {
         // 整次下载(含各跳重定向)共用一个总截止时间,见 DownloadDeadline 的说明
-        val deadline = DownloadDeadline(Config.mediaDownloadTimeoutMs)
+        val deadline = DownloadDeadline(timeoutMs)
         deadline.start()
         try {
             return fromUrlWithin(url, hintName, deadline, trustedMediaOnly)

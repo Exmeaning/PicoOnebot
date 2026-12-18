@@ -412,6 +412,8 @@ object MsgActions {
     private fun getMsg(p: JSONObject): JSONObject {
         if (!KernelGate.ready) return Ob.notReady("get_msg")
         val msgService = KernelGate.msgService() ?: return Ob.notReady("get_msg(msgService)")
+        val epoch = KernelGate.currentEpoch()
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("get_msg")
         val messageId = optIntParam(p, "message_id")
         val entry = MsgIdStore.byMessageId(messageId)
             ?: return Ob.failed(Ob.RC_BAD_PARAM, "未知 message_id: $messageId")
@@ -430,6 +432,9 @@ object MsgActions {
         }
         val res = result.await(Config.kernelTimeoutMs)
             ?: return Ob.failed(Ob.RC_TIMEOUT, "getMsgsByMsgId 超时")
+        if (!KernelGate.isEpochCurrent(epoch)) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "get_msg: 会话已切换，旧结果已丢弃")
+        }
         if (res.code != 0) {
             return Ob.failed(Ob.RC_KERNEL_ERROR, "内核拒绝: code=" + res.code + " " + res.msg)
         }
@@ -437,13 +442,26 @@ object MsgActions {
             ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "内核没有返回该消息")
         // 从库里取回的记录带的是确认后的真 seq;顺手纠正发送时登记的占位值(见 MsgIdStore.updateSeq)
         if (rec.sendStatus == SendTracker.SEND_STATUS_OK && rec.msgSeq != 0L && rec.msgId == entry.msgId) {
+            if (!KernelGate.isEpochCurrent(epoch)) {
+                return Ob.failed(Ob.RC_KERNEL_ERROR, "get_msg: 会话已切换，旧结果已丢弃")
+            }
             MsgIdStore.updateSeq(rec.msgId, rec.msgSeq)
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "get_msg: 会话已切换，旧结果已丢弃")
         }
         val body = MsgCodec.toMessageBody(rec)
             ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "该消息无法解码为 OneBot 格式")
         // 刚发出的图片在实时事件里 url 可能尚未落定，get_msg 回填时再经 get_image
         // 落成本实例的媒体地址，避免客户端加载失败后切走再切回才恢复。
-        MediaUrlResolver.fillMessage(body, MediaUrlResolver.Budget(9))
+        MediaUrlResolver.fillMessage(
+            body,
+            MediaUrlResolver.Budget(9),
+            stillValid = { KernelGate.isEpochCurrent(epoch) }
+        )
+        if (!KernelGate.isEpochCurrent(epoch)) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "get_msg: 会话已切换，旧结果已丢弃")
+        }
         return Ob.ok(body)
     }
 

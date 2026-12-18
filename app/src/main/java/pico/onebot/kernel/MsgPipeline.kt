@@ -266,19 +266,24 @@ object MsgPipeline {
             MsgWatchdog.onInboundMessage(rec.chatType, peer, rec.msgSeq)
             ReadReporter.onInboundMessage(rec.chatType, peer)
         }
-        // 自己刚发出去的图片，实时事件里的 url 可能暂时不可用；收到的消息缺 url 时也补一次。
-        // 历史翻页走 ExtraActions 里的同一解析逻辑，避免“刚发出图片加载失败，切会话再切回来才正常”。
+        // 实时路径只发布已经落地的本地文件，绝不在这里等 downloadRichMedia / 直链下载。
+        // 否则一个未回调的图片就会占住唯一的消费线程，把后续消息和撤回通知全部堵住。
+        // 需要联网回填图片时由历史查询或 get_msg 在动作线程上做，并共用总时间预算。
         val mediaBudget = MediaUrlResolver.Budget(9)
         try {
-            val filled = if (isSelf) {
-                MediaUrlResolver.fillMessage(event, mediaBudget)
-            } else {
-                MediaUrlResolver.fillMessage(event, mediaBudget, onlyMissing = true)
-            }
+            val filled = MediaUrlResolver.fillMessage(
+                event,
+                mediaBudget,
+                onlyMissing = !isSelf,
+                allowNetwork = false,
+                stillValid = { epoch == pipelineEpoch.get() }
+            )
             if (filled > 0) PicoLog.d("live image urls filled: $filled self=$isSelf")
         } catch (t: Throwable) {
             PicoLog.w("live image url fill failed: " + t.message)
         }
+        // 图片发布期间如果已经切号/会话失效，旧账号事件不能进入新会话的 EventBus。
+        if (epoch != pipelineEpoch.get()) return
         EventBus.post(event)
     }
 
