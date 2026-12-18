@@ -1,5 +1,6 @@
 package pico.onebot.action
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -27,5 +28,15 @@ class JsonParamRulesTest {
         assertNull(JsonParamRules.strictBool("yes"))
         assertNull(JsonParamRules.strictBool(1))
         assertNull(JsonParamRules.strictBool(null))
+    }
+
+    @Test
+    fun onlyMissingFieldsUseDefaults() {
+        val params = JSONObject()
+        assertEquals(false, JsonParamRules.bool(params, "flag", false))
+        assertEquals(20L, JsonParamRules.long(params, "count", 20))
+        params.put("flag", JSONObject.NULL).put("count", JSONObject.NULL)
+        assertNull(JsonParamRules.bool(params, "flag", false))
+        assertNull(JsonParamRules.long(params, "count", 20))
     }
 }

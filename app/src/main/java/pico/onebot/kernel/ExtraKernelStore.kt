@@ -28,9 +28,11 @@ object ExtraKernelStore {
         if (!KernelGate.isEpochCurrent(epoch)) return CoalescingWaiters.Outcome.Cancelled
         return bulletinWaiters.await(
             BulletinKey(epoch, groupCode),
-            Config.kernelTimeoutMs,
-            start
-        )
+            Config.kernelTimeoutMs
+        ) { fail ->
+            // reset 可能恰好发生在入口校验之后、等待项登记之前。
+            if (KernelGate.isEpochCurrent(epoch)) start(fail) else fail(-1, "会话已切换")
+        }
     }
 
     fun onGroupBulletinChange(epoch: Long, groupCode: Long, result: GroupBulletin?) {

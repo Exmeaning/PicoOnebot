@@ -6,6 +6,7 @@ import androidx.annotation.RequiresApi
 import org.json.JSONObject
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
+import pico.onebot.kernel.KernelGate
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -1029,10 +1030,11 @@ object MediaFiles {
      *
      * @return `/media/<token>`,由 HttpServer 提供;调用方拼上 host:port。
      */
-    fun publish(f: File): String {
+    fun publish(f: File, expectedEpoch: Long): String? {
         val raw = ByteArray(16).also(tokenRng::nextBytes)
         val token = hex(raw)
         synchronized(tokensLock) {
+            if (!KernelGate.isEpochCurrent(expectedEpoch)) return null
             tokens[token] = f
             // 同一文件重复发布会不断堆积 token,按**插入序**截断最老的。
             // 刚插入的这条位于队尾,不会被自己淘汰 —— 这正是旧实现使用

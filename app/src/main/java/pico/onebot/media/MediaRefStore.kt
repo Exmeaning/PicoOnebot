@@ -67,7 +67,7 @@ object MediaRefStore {
 
     /**
      * @param keys 唯一键,后写覆盖。
-    * @param weakKeys 用户可控、可能跨会话重名的键,同名多候选时 [lookup] 报歧义而不是返回最后一个。
+     * @param weakKeys 用户可控、可能跨会话重名的键,同名多候选时 [lookup] 报歧义而不是返回最后一个。
      */
     @Synchronized
     fun put(

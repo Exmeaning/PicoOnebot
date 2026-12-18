@@ -53,7 +53,7 @@ object MediaActions {
         return f
     }
 
-    private fun fetch(p: JSONObject, kind: String): JSONObject {
+    internal fun fetch(p: JSONObject, kind: String, epoch: Long = KernelGate.currentEpoch()): JSONObject {
         // 唯一键在前、file 最后:file 可能是用户起的原名(弱键),弱键槽位被挤出或同名旧候选淘汰后
         // 只剩一个时它也会"唯一命中",排在前面就会盖过上游同时给的、指向另一条消息的 file_id。
         // 只给 file 的老调用方(绝大多数)不受影响。
@@ -63,7 +63,6 @@ object MediaActions {
             .distinct()
         if (keys.isEmpty()) return Ob.failed(Ob.RC_BAD_PARAM, "需要 file / file_id / element_id")
 
-        val epoch = KernelGate.currentEpoch()
         if (!KernelGate.isEpochCurrent(epoch)) {
             return Ob.notReady("get_$kind")
         }
@@ -82,7 +81,7 @@ object MediaActions {
             )
         }
         if (!KernelGate.isEpochCurrent(epoch)) {
-            return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
+            return Ob.sessionChanged("get_$kind")
         }
 
         val thumb = p.optBoolean("thumb", false)
@@ -113,7 +112,7 @@ object MediaActions {
             val timeout = remainingMs(Config.mediaDownloadTimeoutMs)
             if (timeout > 0L) f = viaUrl(ref, kind, "直链优先", timeout)
             if (!KernelGate.isEpochCurrent(epoch)) {
-                return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
+                return Ob.sessionChanged("get_$kind")
             }
         }
 
@@ -125,7 +124,7 @@ object MediaActions {
                     null
                 } else {
                     MediaDownloader.fetch(
-                        ref.chatType, ref.peerUid, ref.msgId, ref.elementId, ref.localPath, thumb, timeout
+                        ref.chatType, ref.peerUid, ref.msgId, ref.elementId, ref.localPath, thumb, timeout, epoch
                     )
                 }
             } catch (t: Throwable) {
@@ -133,7 +132,7 @@ object MediaActions {
                 null
             }
             if (!KernelGate.isEpochCurrent(epoch)) {
-                return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
+                return Ob.sessionChanged("get_$kind")
             }
         }
 
@@ -143,7 +142,7 @@ object MediaActions {
             if (timeout > 0L) f = viaUrl(ref, kind, "直链回退", timeout)
         }
         if (!KernelGate.isEpochCurrent(epoch)) {
-            return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
+            return Ob.sessionChanged("get_$kind")
         }
         if (f == null) {
             return Ob.failed(
@@ -153,12 +152,13 @@ object MediaActions {
         }
 
         val fileLen = f.length()
+        val token = MediaFiles.publish(f, epoch) ?: return Ob.sessionChanged("get_$kind")
         val data = JSONObject()
             .put("file", f.absolutePath)
             .put("path", f.absolutePath)
             .put("file_name", ref.fileName)
             .put("file_size", fileLen)
-            .put("url", mediaUrl(MediaFiles.publish(f)))
+            .put("url", mediaUrl(token))
 
         // 小文件默认顺手给 base64,省掉上游再发一次 HTTP;显式 base64=false 时一律不编码,
         // 显式 base64=true 也受硬上限约束,避免大文件整块读进宿主 QQ 堆内存导致 OOM。
@@ -180,7 +180,7 @@ object MediaActions {
             }
         }
         if (!KernelGate.isEpochCurrent(epoch)) {
-            return Ob.failed(Ob.RC_KERNEL_ERROR, "会话已切换，媒体请求已取消")
+            return Ob.sessionChanged("get_$kind")
         }
         PicoLog.i("get_$kind -> " + f.absolutePath + " " + fileLen + "B")
         return Ob.ok(data)

@@ -268,7 +268,7 @@ object MsgIdStore {
     ): Entry = assignLocked(msgId, msgSeq, chatType, peerUid, senderUin, time, seqUnconfirmed)
 
     /**
-     * 解码历史/get_msg 时专用：在 MsgIdStore 的锁内再校验账号代际，旧账号的迟到记录
+     * 发送或解码消息时在 MsgIdStore 的锁内校验账号代际，旧账号的迟到记录
      * 不写缓存。与 [onSessionLost]/[switchAccount] 的清空互斥；不在这里等任何内核回调。
      */
     @Synchronized
@@ -354,10 +354,8 @@ object MsgIdStore {
      * 用服务端确认后的 msgSeq 覆盖已登记的 seq。
      *
      * 自己发的消息在 `onAddSendMsg` 时 seq 还是占位值(连续几条发送共用同一个),
-     * 服务端分配的真 seq 要等 sendStatus=成功 的那次更新才带回来。[assign] 只补 0 值,
-     * 不会纠正占位值 —— 结果别人回复机器人的消息时按真 seq 查 [bySeq] 查不到。
-     * 只应在确认过的记录(sendStatus=2)上调用。
-    */
+     * 收到 sendStatus=2 的更新时直接修正 [bySeq]，无需等到下一次完整解码。
+     */
     @Synchronized
     fun updateSeq(msgId: Long, msgSeq: Long, expectedEpoch: Long? = null): Boolean {
         if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return false
@@ -367,7 +365,7 @@ object MsgIdStore {
         val updated = Entry(
             existing.messageId,
             existing.msgId,
-            if (msgSeq != 0L) msgSeq else existing.msgSeq,
+            msgSeq,
             existing.chatType,
             existing.peerUid,
             existing.senderUin,

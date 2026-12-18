@@ -1,5 +1,7 @@
 package pico.onebot.msg
 
+import pico.onebot.kernel.KernelGate
+
 /**
  * 合并转发 `resId` → 拉取它所需的上下文(根消息所在会话 + 根 msgId + 父 msgId)。
  *
@@ -47,9 +49,12 @@ object ForwardStore {
      * 登记 resId。chatType/peerUid/msgId 是承载转发元素的那条记录自己的会话和 msgId;
      * 若当前线程挂着根上下文(正在解码某个转发的内层记录),改记为 (根会话, 根 msgId, 父=msgId)。
      */
-    fun put(resId: String?, chatType: Int, peerUid: String?, msgId: Long, keepExisting: Boolean = false) {
+    fun put(
+        resId: String?, chatType: Int, peerUid: String?, msgId: Long,
+        keepExisting: Boolean = false, expectedEpoch: Long = KernelGate.currentEpoch()
+    ) {
         if (resId.isNullOrEmpty() || msgId == 0L) return
-        putRef(resId, resolveRef(currentRoot.get(), chatType, peerUid, msgId), keepExisting)
+        putRef(resId, resolveRef(currentRoot.get(), chatType, peerUid, msgId), keepExisting, expectedEpoch)
     }
 
     internal fun resolveRef(root: Root?, chatType: Int, peerUid: String?, msgId: Long): Ref =
@@ -60,7 +65,8 @@ object ForwardStore {
         }
 
     @Synchronized
-    private fun putRef(resId: String, ref: Ref, keepExisting: Boolean) {
+    private fun putRef(resId: String, ref: Ref, keepExisting: Boolean, expectedEpoch: Long) {
+        if (!KernelGate.isEpochCurrent(expectedEpoch)) return
         if (keepExisting && map.containsKey(resId)) return
         map[resId] = ref
         while (map.size > CAP) {

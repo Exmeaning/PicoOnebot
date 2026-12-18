@@ -88,6 +88,8 @@ dependencies {
     compileOnly(libs.androidx.fragment)
     compileOnly(libs.androidx.core)
     testImplementation(libs.junit)
+    // 本地单测用宿主接口的动态代理模拟内核回调与切号。
+    testImplementation(files("libs/source.jar"))
     // Android 的 android.jar 只提供 org.json 存根；本地单测需要可执行的实现来覆盖
     // MediaUrlResolver 对数组/CQ 码两种 message_format 的回填。
     testImplementation("org.json:json:20240303")

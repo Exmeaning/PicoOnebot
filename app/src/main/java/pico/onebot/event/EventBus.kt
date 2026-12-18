@@ -3,6 +3,7 @@ package pico.onebot.event
 import org.json.JSONObject
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
+import pico.onebot.kernel.KernelGate
 import pico.onebot.net.Transport
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicLong
@@ -15,7 +16,10 @@ object EventBus {
 
     private val offerLock = Any()
 
-    private lateinit var queue: ArrayBlockingQueue<JSONObject>
+    // 消息与通知可能在排队期间切号。生命周期事件没有所属账号，仍按原顺序投递。
+    private class QueuedEvent(val body: JSONObject, val epoch: Long?)
+
+    private lateinit var queue: ArrayBlockingQueue<QueuedEvent>
 
     private val posted = AtomicLong()
     private val dropped = AtomicLong()
@@ -33,11 +37,12 @@ object EventBus {
         PicoLog.i("event bus started, queue=" + Config.eventQueueSize)
     }
 
-    fun post(event: JSONObject) {
+    fun post(event: JSONObject, epoch: Long? = null) {
         if (!running) return
+        val queued = QueuedEvent(event, epoch)
         posted.incrementAndGet()
         synchronized(offerLock) {
-            while (!queue.offer(event)) {
+            while (!queue.offer(queued)) {
                 if (queue.poll() != null) dropped.incrementAndGet()
             }
         }
@@ -45,7 +50,7 @@ object EventBus {
 
     private fun pump() {
         while (running) {
-            val e = try {
+            val queued = try {
                 queue.take()
             } catch (t: InterruptedException) {
                 if (!running) return
@@ -56,7 +61,9 @@ object EventBus {
                 continue
             }
             try {
+                val e = queued.body
                 val text = e.toString()
+                if (queued.epoch != null && !KernelGate.isEpochCurrent(queued.epoch)) continue
                 val isMeta = e.optString("post_type") == "meta_event"
                 val wsDelivered = Transport.broadcast(text, isMeta)
                 val hasHttpConsumer = pico.onebot.net.HttpReporter.targetCount() > 0

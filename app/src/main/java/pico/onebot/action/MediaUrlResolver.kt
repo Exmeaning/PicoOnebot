@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import pico.onebot.PicoBoot
 import pico.onebot.core.PicoLog
+import pico.onebot.kernel.KernelGate
 import pico.onebot.media.MediaFiles
 import pico.onebot.msg.MsgCodec
 
@@ -40,7 +41,7 @@ object MediaUrlResolver {
     /**
      * @param allowNetwork 实时消息传 false：只用本地已经落地的文件，绝不等待内核下载。
      * @param urlAvailable 没有可用的 /media 基地址时保留原始 url，不把它覆盖成不可访问的地址。
-     * @param resolve 便于回归测试注入；生产路径是 ActionRouter 的 get_image。
+     * @param resolve 便于回归测试注入；生产路径沿用请求开始时的会话调用 get_image。
      */
     fun fillMessage(
         body: JSONObject,
@@ -48,8 +49,9 @@ object MediaUrlResolver {
         onlyMissing: Boolean = false,
         allowNetwork: Boolean = true,
         urlAvailable: () -> Boolean = { PicoBoot.mediaUrlAvailable() },
-        stillValid: () -> Boolean = { true },
-        resolve: (JSONObject) -> JSONObject = { ActionRouter.call("get_image", it) }
+        expectedEpoch: Long = KernelGate.currentEpoch(),
+        stillValid: () -> Boolean = { KernelGate.isEpochCurrent(expectedEpoch) },
+        resolve: (JSONObject) -> JSONObject = { MediaActions.fetch(it, "image", expectedEpoch) }
     ): Int {
         if (!urlAvailable() || !stillValid()) return 0
         val raw = body.opt("message")
@@ -65,12 +67,13 @@ object MediaUrlResolver {
             else -> return 0
         }
         val resolved = fillSegments(
-            segments, budget, onlyMissing, allowNetwork, urlAvailable, stillValid, resolve
+            segments, budget, onlyMissing, allowNetwork, urlAvailable, expectedEpoch, stillValid, resolve
         )
         if (resolved > 0) {
             // message_format=string 时 message 本身也是 CQ 码，必须一起刷新。
-            if (stringMode) body.put("message", MsgCodec.toCq(segments))
-            body.put("raw_message", MsgCodec.toCq(segments))
+            val cq = MsgCodec.toCq(segments)
+            if (stringMode) body.put("message", cq)
+            body.put("raw_message", cq)
         }
         return resolved
     }
@@ -81,8 +84,9 @@ object MediaUrlResolver {
         onlyMissing: Boolean = false,
         allowNetwork: Boolean = true,
         urlAvailable: () -> Boolean = { PicoBoot.mediaUrlAvailable() },
-        stillValid: () -> Boolean = { true },
-        resolve: (JSONObject) -> JSONObject = { ActionRouter.call("get_image", it) },
+        expectedEpoch: Long = KernelGate.currentEpoch(),
+        stillValid: () -> Boolean = { KernelGate.isEpochCurrent(expectedEpoch) },
+        resolve: (JSONObject) -> JSONObject = { MediaActions.fetch(it, "image", expectedEpoch) },
         resolveLocal: ((JSONObject) -> String)? = null
     ): Int {
         var resolved = 0
@@ -97,7 +101,8 @@ object MediaUrlResolver {
 
             // 优先用消息记录里已经存在的本地文件；只做文件存在性检查和内存登记，
             // 不触发 downloadRichMedia，也不等待任何内核回调。
-            val local = resolveLocal?.invoke(data) ?: localUrl(data, urlAvailable)
+            val local = resolveLocal?.invoke(data) ?: localUrl(data, urlAvailable, expectedEpoch)
+            if (!stillValid()) break
             if (local.isNotEmpty()) {
                 data.put("url", local)
                 resolved++
@@ -144,7 +149,7 @@ object MediaUrlResolver {
      * 只发布已经在本地的文件。原消息的 path 来自内核的图片元素；这里不接受
      * http/base64 等会触发网络或解码的来源，避免在消息消费线程里做 IO。
      */
-    private fun localUrl(data: JSONObject, urlAvailable: () -> Boolean): String {
+    private fun localUrl(data: JSONObject, urlAvailable: () -> Boolean, epoch: Long): String {
         if (!urlAvailable()) return ""
         val spec = data.optString("path").trim()
         if (spec.isEmpty()) return ""
@@ -155,7 +160,7 @@ object MediaUrlResolver {
         return try {
             val f = MediaFiles.resolve(spec)
             if (f.isFile && f.length() > 0L) {
-                MediaActions.baseUrl() + MediaFiles.publish(f)
+                MediaActions.baseUrl() + (MediaFiles.publish(f, epoch) ?: return "")
             } else {
                 ""
             }

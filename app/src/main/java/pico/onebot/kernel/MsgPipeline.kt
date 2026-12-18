@@ -40,7 +40,6 @@ object MsgPipeline {
     private val pendingEmpty = LinkedHashSet<Long>()
 
     private val queueLock = Any()
-    private val pipelineEpoch = AtomicLong(0L)
 
     private lateinit var queue: ArrayBlockingQueue<Job>
 
@@ -91,9 +90,8 @@ object MsgPipeline {
         Thread({ pump() }, "pico-msgpipe").apply { isDaemon = true }.start()
     }
 
-    /** 会话丢失/切号时递增代际并清空队列与去重表,阻止旧账号消息串发到新会话。 */
+    /** KernelGate 递增会话代际后清空队列与去重表,阻止旧账号消息串发到新会话。 */
     fun reset() {
-        pipelineEpoch.incrementAndGet()
         if (running) {
             synchronized(queueLock) {
                 queue.clear()
@@ -107,37 +105,39 @@ object MsgPipeline {
 
     // ---------------- 内核回调入口(必须极快返回) ----------------
 
-    fun onIncoming(source: String, records: ArrayList<MsgRecord>) {
-        if (records.isEmpty()) return
-        for (r in records) SendTracker.onRecordSeen(r)
-        offer(Job(KIND_INCOMING, pipelineEpoch.get(), ArrayList(records)))
+    fun onIncoming(source: String, records: ArrayList<MsgRecord>, epoch: Long) {
+        if (records.isEmpty() || !KernelGate.isEpochCurrent(epoch)) return
+        for (r in records) SendTracker.onRecordSeen(r, epoch)
+        offer(Job(KIND_INCOMING, epoch, ArrayList(records)))
     }
 
-    fun onUpdate(records: ArrayList<MsgRecord>) {
-        if (records.isEmpty()) return
-        for (r in records) SendTracker.onRecordSeen(r)
-        offer(Job(KIND_UPDATE, pipelineEpoch.get(), ArrayList(records)))
+    fun onUpdate(records: ArrayList<MsgRecord>, epoch: Long) {
+        if (records.isEmpty() || !KernelGate.isEpochCurrent(epoch)) return
+        for (r in records) SendTracker.onRecordSeen(r, epoch)
+        offer(Job(KIND_UPDATE, epoch, ArrayList(records)))
     }
 
-    fun onSelfSent(record: MsgRecord) {
-        SendTracker.onRecordSeen(record)
-        offer(Job(KIND_SELF_SENT, pipelineEpoch.get(), listOf(record)))
+    fun onSelfSent(record: MsgRecord, epoch: Long) {
+        if (!KernelGate.isEpochCurrent(epoch)) return
+        SendTracker.onRecordSeen(record, epoch)
+        offer(Job(KIND_SELF_SENT, epoch, listOf(record)))
     }
 
     /**
      * 发送失败的异步通知。快路径立即唤醒 SendTracker,耗时的查表/JNI 富化卸载到管道线程执行。
      */
-    fun onSendError(msgId: Long, contact: Any?, code: Int, msg: String) {
+    fun onSendError(msgId: Long, contact: Any?, code: Int, msg: String, epoch: Long) {
+        if (!KernelGate.isEpochCurrent(epoch)) return
         val c = contact as? com.tencent.qqnt.kernelpublic.nativeinterface.Contact
         val chatType = c?.chatType ?: 0
         val peerUid = c?.peerUid ?: ""
         sendErrors.incrementAndGet()
         PicoLog.w("send failed msgId=$msgId chat=$chatType peer=$peerUid code=$code $msg")
-        SendTracker.onSendError(msgId, chatType, peerUid, code, msg)
+        SendTracker.onSendError(msgId, chatType, peerUid, code, msg, epoch)
         offer(
             Job(
                 kind = KIND_SEND_ERROR,
-                epoch = pipelineEpoch.get(),
+                epoch = epoch,
                 sendError = SendErrorPayload(msgId, chatType, peerUid, code, msg)
             )
         )
@@ -153,6 +153,7 @@ object MsgPipeline {
         if (!running) return
         enqueued.incrementAndGet()
         synchronized(queueLock) {
+            if (!KernelGate.isEpochCurrent(job.epoch)) return
             while (!queue.offer(job)) {
                 if (queue.poll() != null) droppedIn.incrementAndGet()
             }
@@ -173,7 +174,7 @@ object MsgPipeline {
                 PicoLog.w("msgpipe take failed", t)
                 continue
             }
-            if (job.epoch != pipelineEpoch.get()) continue
+            if (!KernelGate.isEpochCurrent(job.epoch)) continue
             if (job.kind == KIND_SEND_ERROR) {
                 try {
                     job.sendError?.let { handleSendError(it, job.epoch) }
@@ -183,7 +184,7 @@ object MsgPipeline {
                 continue
             }
             for (r in job.records) {
-                if (job.epoch != pipelineEpoch.get()) break
+                if (!KernelGate.isEpochCurrent(job.epoch)) break
                 try {
                     when (job.kind) {
                         KIND_INCOMING -> handleIncoming(r, job.epoch, forceSelf = false)
@@ -198,7 +199,7 @@ object MsgPipeline {
     }
 
     private fun handleSendError(p: SendErrorPayload, epoch: Long) {
-        if (epoch != pipelineEpoch.get()) return
+        if (!KernelGate.isEpochCurrent(epoch)) return
         val entry = MsgIdStore.byMsgId(p.msgId)
         val event = Ob.event("notice")
             .put("notice_type", "pico_send_failed")
@@ -209,39 +210,40 @@ object MsgPipeline {
         if (p.chatType == 2) {
             event.put("group_id", p.peerUid.toLongOrNull() ?: 0L)
         } else {
-            event.put("user_id", UinUidStore.uin(p.peerUid))
+            event.put("user_id", UinUidStore.uin(p.peerUid, epoch))
         }
-        if (epoch != pipelineEpoch.get()) return
-        EventBus.post(event)
+        if (!KernelGate.isEpochCurrent(epoch)) return
+        EventBus.post(event, epoch)
     }
 
     private fun handleIncoming(rec: MsgRecord, epoch: Long, forceSelf: Boolean = false) {
-        if (epoch != pipelineEpoch.get()) return
+        if (!KernelGate.isEpochCurrent(epoch)) return
         // 内核会为"发送失败 / 占位 / 已清空"的消息也回调 MsgRecord,elements 是空的。
         // 放它过去就会变成一条 user_id=0、message=[] 的垃圾事件,还白占一个 message_id。
         if ((rec.elements?.size ?: 0) == 0) {
             droppedJunk.incrementAndGet()
-            markPendingEmpty(rec.msgId)
+            markPendingEmpty(rec.msgId, epoch)
             if (PicoLog.debugEnabled) PicoLog.d("drop empty record " + digest(rec))
             return
         }
         if (rec.msgId == 0L) noMsgId.incrementAndGet()
         if (seenContains(rec.msgId)) return
 
-        val isSelf = forceSelf || isSelfSent(rec)
+        val isSelf = forceSelf || MsgCodec.isSelfSent(rec)
         if (isSelf && !Config.reportSelfMessage) {
-            markSeen(rec.msgId)
+            markSeen(rec.msgId, epoch)
             return
         }
         if (PicoLog.debugEnabled) PicoLog.d((if (isSelf) "self " else "recv ") + digest(rec))
 
-        val body = MsgCodec.toMessageBody(rec) ?: run {
+        val body = MsgCodec.toMessageBody(rec, epoch, isSelf) ?: run {
+            if (!KernelGate.isEpochCurrent(epoch)) return
             droppedJunk.incrementAndGet()
-            markPendingEmpty(rec.msgId)
+            markPendingEmpty(rec.msgId, epoch)
             if (PicoLog.debugEnabled) PicoLog.d("drop empty decoded record " + digest(rec))
             return
         }
-        if (epoch != pipelineEpoch.get()) return
+        if (!KernelGate.isEpochCurrent(epoch)) return
         val event = Ob.event(if (isSelf) "message_sent" else "message")
         val keys = body.keys()
         while (keys.hasNext()) {
@@ -253,18 +255,18 @@ object MsgPipeline {
             // 私聊自发消息里 user_id 是**自己**,不补 target_id 的话"发给了谁"就彻底丢了
             // (群聊有 group_id 所以不受影响)。上游框架靠这个字段归会话。
             if (rec.chatType != 2) {
-                val target = if (rec.peerUin > 0) rec.peerUin else UinUidStore.uin(rec.peerUid)
+                val target = if (rec.peerUin > 0) rec.peerUin else UinUidStore.uin(rec.peerUid, epoch)
                 if (target > 0) event.put("target_id", target)
             }
         }
-        if (epoch != pipelineEpoch.get()) return
-        if (!markSeen(rec.msgId)) return
+        if (!KernelGate.isEpochCurrent(epoch)) return
+        if (!markSeen(rec.msgId, epoch)) return
         converted.incrementAndGet()
         pico.onebot.core.Counters.onRecv()
         if (!isSelf) {
             val peer = rec.peerUid ?: ""
-            MsgWatchdog.onInboundMessage(rec.chatType, peer, rec.msgSeq)
-            ReadReporter.onInboundMessage(rec.chatType, peer)
+            MsgWatchdog.onInboundMessage(rec.chatType, peer, rec.msgSeq, epoch)
+            ReadReporter.onInboundMessage(rec.chatType, peer, epoch)
         }
         // 实时路径只发布已经落地的本地文件，绝不在这里等 downloadRichMedia / 直链下载。
         // 否则一个未回调的图片就会占住唯一的消费线程，把后续消息和撤回通知全部堵住。
@@ -276,15 +278,15 @@ object MsgPipeline {
                 mediaBudget,
                 onlyMissing = !isSelf,
                 allowNetwork = false,
-                stillValid = { epoch == pipelineEpoch.get() }
+                expectedEpoch = epoch
             )
             if (filled > 0) PicoLog.d("live image urls filled: $filled self=$isSelf")
         } catch (t: Throwable) {
             PicoLog.w("live image url fill failed: " + t.message)
         }
         // 图片发布期间如果已经切号/会话失效，旧账号事件不能进入新会话的 EventBus。
-        if (epoch != pipelineEpoch.get()) return
-        EventBus.post(event)
+        if (!KernelGate.isEpochCurrent(epoch)) return
+        EventBus.post(event, epoch)
     }
 
     private fun revokeElementOf(rec: MsgRecord) = try {
@@ -293,18 +295,18 @@ object MsgPipeline {
         null
     }
 
-    private fun uinOfUid(uid: String?): Long {
+    private fun uinOfUid(uid: String?, epoch: Long): Long {
         if (uid.isNullOrEmpty()) return 0L
         if (uid == KernelGate.selfUid()) return KernelGate.selfUin()
-        return UinUidStore.uin(uid)
+        return UinUidStore.uin(uid, epoch)
     }
 
     private fun handleUpdate(rec: MsgRecord, epoch: Long) {
-        if (epoch != pipelineEpoch.get()) return
-        if (rec.recallTime > 0 && markRecalled(rec.msgId)) {
+        if (!KernelGate.isEpochCurrent(epoch)) return
+        if (rec.recallTime > 0 && markRecalled(rec.msgId, epoch)) {
             val entry = MsgIdStore.byMsgId(rec.msgId)
             val messageId = entry?.messageId ?: 0
-            val operator = if (rec.senderUin > 0) rec.senderUin else UinUidStore.uin(rec.senderUid)
+            val operator = if (rec.senderUin > 0) rec.senderUin else UinUidStore.uin(rec.senderUid, epoch)
             // 群里撤回的人不一定是发消息的人(管理员可以撤别人的)。被撤回的记录里,元素会换成一条灰条,
             // 上面写着操作者和原发送者;以前两个字段都填记录的发送者,管理员撤回时 operator_id 是错的。
             // 灰条里拿不到的那一项退回原来的取法。
@@ -315,17 +317,17 @@ object MsgPipeline {
                 val revoke = revokeElementOf(rec)
                 if (revoke != null) {
                     groupRecallsWithRevoke.incrementAndGet()
-                    uinOfUid(revoke.origMsgSenderUid).let { if (it > 0L) recallUser = it }
-                    uinOfUid(revoke.operatorUid).let { if (it > 0L) recallOperator = it }
+                    uinOfUid(revoke.origMsgSenderUid, epoch).let { if (it > 0L) recallUser = it }
+                    uinOfUid(revoke.operatorUid, epoch).let { if (it > 0L) recallOperator = it }
                     if (recallOperator != recallUser) groupRecallsByOther.incrementAndGet()
                 }
             }
-            if (epoch != pipelineEpoch.get()) return
+            if (!KernelGate.isEpochCurrent(epoch)) return
             val event = Ob.event("notice")
             // OneBot 11 的 friend_recall.user_id 是**好友**的 QQ 号。以前填被撤回记录的发送者,
             // 机器人撤回自己发给好友的消息时就成了自己的号。私聊会话对端就是好友;取不到才退回发送者。
             val friendUin = if (rec.chatType != 2) {
-                val peer = if (rec.peerUin > 0) rec.peerUin else UinUidStore.uin(rec.peerUid)
+                val peer = if (rec.peerUin > 0) rec.peerUin else UinUidStore.uin(rec.peerUid, epoch)
                 if (peer > 0L) peer else operator
             } else 0L
             if (rec.chatType == 2) {
@@ -340,18 +342,18 @@ object MsgPipeline {
                     .put("operator_id", operator)
                     .put("message_id", messageId)
             }
-            EventBus.post(event)
+            if (KernelGate.isEpochCurrent(epoch)) EventBus.post(event, epoch)
             return
         }
         // 自己发的消息:sendStatus=成功 的这次更新才带服务端分配的真 seq,纠正登记时的占位值
         if (rec.recallTime <= 0 && rec.sendStatus == SendTracker.SEND_STATUS_OK && rec.msgSeq != 0L) {
-            MsgIdStore.updateSeq(rec.msgId, rec.msgSeq)
+            MsgIdStore.updateSeq(rec.msgId, rec.msgSeq, epoch)
         }
         // 未被去重闸放行过的更新(例如离线消息先 update 后 add,或初始空记录后续补齐)也要能成为 message。
         // 但只补投新近的:旧消息的更新(表情回应等)不是新消息,见 REPLAY_WINDOW_SEC。
         // 例外是本进程见过它以空记录到达(pendingEmpty):那是从没投过的消息,无论多老都要补投。
         if (rec.recallTime <= 0 && !seenContains(rec.msgId) && (rec.elements?.size ?: 0) > 0) {
-            val wasEmpty = takePendingEmpty(rec.msgId)
+            val wasEmpty = takePendingEmpty(rec.msgId, epoch)
             if (!replayAllowed(wasEmpty, rec.msgTime, System.currentTimeMillis() / 1000L, REPLAY_WINDOW_SEC)) {
                 droppedStaleUpdate.incrementAndGet()
                 if (PicoLog.debugEnabled) PicoLog.d("skip stale update " + digest(rec))
@@ -373,17 +375,6 @@ object MsgPipeline {
         return msgTimeSec >= nowSec - windowSec
     }
 
-    /**
-     * 自发判定**优先比 uid**:NT 的 MsgRecord 常常只填 senderUid 而把 senderUin 留成 0,
-     * 只比 uin 就会把自己发的消息当成别人发的再投一条 message —— 机器人当场自问自答。
-     */
-    private fun isSelfSent(rec: MsgRecord): Boolean {
-        val selfUid = KernelGate.selfUid()
-        if (selfUid.isNotEmpty() && rec.senderUid == selfUid) return true
-        val selfUin = KernelGate.selfUin()
-        return selfUin > 0 && rec.senderUin == selfUin
-    }
-
     /** sendStatus / sendType 没有公开枚举,取值只能靠线上样本认,所以原样打出来。 */
     private fun digest(rec: MsgRecord): String =
         "msgId=" + rec.msgId + " seq=" + rec.msgSeq + " chat=" + rec.chatType +
@@ -397,16 +388,18 @@ object MsgPipeline {
 
     // ---------------- 去重 ----------------
 
-    private fun markSeen(msgId: Long): Boolean = synchronized(seen) {
+    private fun markSeen(msgId: Long, epoch: Long): Boolean = synchronized(seen) {
+        if (!KernelGate.isEpochCurrent(epoch)) return false
         if (msgId == 0L) return true
         if (!seen.add(msgId)) return false
         trim(seen)
         true
     }
 
-    private fun markPendingEmpty(msgId: Long) {
+    private fun markPendingEmpty(msgId: Long, epoch: Long) {
         if (msgId == 0L) return
         synchronized(pendingEmpty) {
+            if (!KernelGate.isEpochCurrent(epoch)) return
             pendingEmpty.add(msgId)
             while (pendingEmpty.size > PENDING_EMPTY_CAP) {
                 val it = pendingEmpty.iterator()
@@ -417,12 +410,13 @@ object MsgPipeline {
         }
     }
 
-    private fun takePendingEmpty(msgId: Long): Boolean =
-        msgId != 0L && synchronized(pendingEmpty) { pendingEmpty.remove(msgId) }
+    private fun takePendingEmpty(msgId: Long, epoch: Long): Boolean =
+        msgId != 0L && synchronized(pendingEmpty) { KernelGate.isEpochCurrent(epoch) && pendingEmpty.remove(msgId) }
 
     private fun seenContains(msgId: Long): Boolean = synchronized(seen) { seen.contains(msgId) }
 
-    private fun markRecalled(msgId: Long): Boolean = synchronized(recalled) {
+    private fun markRecalled(msgId: Long, epoch: Long): Boolean = synchronized(recalled) {
+        if (!KernelGate.isEpochCurrent(epoch)) return false
         if (!recalled.add(msgId)) return false
         trim(recalled)
         true

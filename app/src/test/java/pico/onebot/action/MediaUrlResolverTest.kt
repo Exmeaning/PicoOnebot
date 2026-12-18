@@ -168,4 +168,21 @@ class MediaUrlResolverTest {
             segments.getJSONObject(1).getJSONObject("data").getString("url")
         )
     }
+
+    @Test
+    fun accountSwitchDuringLocalLookupPreservesOriginalUrl() {
+        var valid = true
+        val segments = bodyWithImages(1).getJSONArray("message")
+        val count = MediaUrlResolver.fillSegments(
+            segments, MediaUrlResolver.Budget(0),
+            urlAvailable = { true },
+            stillValid = { valid },
+            resolveLocal = {
+                valid = false
+                "http://example.test/media/stale"
+            }
+        )
+        assertEquals(0, count)
+        assertEquals("", segments.getJSONObject(0).getJSONObject("data").getString("url"))
+    }
 }

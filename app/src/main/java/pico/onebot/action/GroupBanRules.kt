@@ -22,17 +22,7 @@ internal object GroupBanRules {
      */
     fun resolve(present: Boolean, raw: Any?): Int? {
         if (!present) return DEFAULT_DURATION_SECONDS
-        val seconds: Long = when (raw) {
-            is Byte, is Short, is Int, is Long -> (raw as Number).toLong()
-            is Float, is Double -> {
-                val d = (raw as Number).toDouble()
-                if (!d.isFinite() || d % 1.0 != 0.0) return null
-                if (d < 0.0 || d > MAX_DURATION_SECONDS.toDouble()) return null
-                d.toLong()
-            }
-            is String -> raw.trim().toLongOrNull() ?: return null
-            else -> return null
-        }
+        val seconds = JsonParamRules.strictLong(raw) ?: return null
         if (seconds < 0L || seconds > MAX_DURATION_SECONDS) return null
         return seconds.toInt()
     }

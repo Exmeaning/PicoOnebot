@@ -65,11 +65,12 @@ object MsgCodec {
         elements: List<MsgElement>?,
         ctx: MsgRecord? = null,
         inForward: Boolean = false,
-        expectedEpoch: Long? = null
+        expectedEpoch: Long
     ): JSONArray {
         val arr = JSONArray()
         if (elements == null) return arr
         for (e in elements) {
+            if (!KernelGate.isEpochCurrent(expectedEpoch)) break
             val seg = try {
                 elementToSegment(e, ctx, inForward, expectedEpoch)
             } catch (t: Throwable) {
@@ -85,7 +86,7 @@ object MsgCodec {
         e: MsgElement,
         ctx: MsgRecord?,
         inForward: Boolean,
-        expectedEpoch: Long? = null
+        expectedEpoch: Long
     ): JSONObject? = when (e.elementType) {
         T_TEXT -> {
             val t = e.textElement
@@ -124,16 +125,10 @@ object MsgCodec {
             // 被引用的消息早于本进程启动时,映射表里本来就没有它。但我们手上有真实
             // msgId,就地登记一个,上游才拿得到非 0 的 id,之后 get_msg 也能查回来。
             if (entry == null && srcMsgId != 0L && ctx != null) {
-                entry = if (expectedEpoch != null) {
-                    MsgIdStore.assignForEpoch(
-                        srcMsgId, srcSeq, ctx.chatType, ctx.peerUid ?: "", 0L, re.replyMsgTime ?: 0L,
-                        expectedEpoch = expectedEpoch
-                    )
-                } else {
-                    MsgIdStore.assign(
-                        srcMsgId, srcSeq, ctx.chatType, ctx.peerUid ?: "", 0L, re.replyMsgTime ?: 0L
-                    )
-                }
+                entry = MsgIdStore.assignForEpoch(
+                    srcMsgId, srcSeq, ctx.chatType, ctx.peerUid ?: "", 0L, re.replyMsgTime ?: 0L,
+                    expectedEpoch = expectedEpoch
+                )
             }
             seg(
                 "reply",
@@ -235,7 +230,9 @@ object MsgCodec {
             if (resId != null) {
                 // 同一个 resId 现在可以被机器人复用发到别的会话(见 ForwardCard)。卡片副本不覆盖已有的登记:
                 // 副本可能是投递失败的本地记录,覆盖后 get_forward_msg / 再次复用都会去拉那条坏记录
-                if (ctx != null) ForwardStore.put(resId, ctx.chatType, ctx.peerUid, ctx.msgId, keepExisting = true)
+                if (ctx != null) ForwardStore.put(
+                    resId, ctx.chatType, ctx.peerUid, ctx.msgId, keepExisting = true, expectedEpoch = expectedEpoch
+                )
                 seg("forward", JSONObject().put("id", resId))
             } else {
                 seg("json", JSONObject().put("data", raw))
@@ -256,7 +253,7 @@ object MsgCodec {
         T_MULTI_FORWARD -> e.multiForwardMsgElement?.let {
             // resId 只是个句柄,内容要另外用 getMultiMsg 拉;而那个接口要的是会话+msgId,
             // 所以这里把 resId → 承载消息的对应关系记下来,get_forward_msg 才回查得到。
-            if (ctx != null) ForwardStore.put(it.resId, ctx.chatType, ctx.peerUid, ctx.msgId)
+            if (ctx != null) ForwardStore.put(it.resId, ctx.chatType, ctx.peerUid, ctx.msgId, expectedEpoch = expectedEpoch)
             seg("forward", JSONObject().put("id", it.resId ?: ""))
         }
 
@@ -347,7 +344,7 @@ object MsgCodec {
         url: String = "",
         inForward: Boolean = false,
         nameIsUserChosen: Boolean = false,
-        expectedEpoch: Long? = null
+        expectedEpoch: Long
     ) {
         if (ctx == null || e.elementId == 0L) return
         val ref = MediaRefStore.Ref(
@@ -511,15 +508,16 @@ object MsgCodec {
      * @throws UnsupportedSegment 遇到本阶段还做不到的段(调用方转成 retcode 1404)。
      * @throws BadSegmentParam 已知消息段但参数缺失或非法(调用方转成 retcode 10001)。
      */
-    fun toElements(segments: JSONArray): ArrayList<MsgElement> {
+    fun toElements(segments: JSONArray, epoch: Long): ArrayList<MsgElement> {
         val out = ArrayList<MsgElement>()
         for (i in 0 until segments.length()) {
+            if (!KernelGate.isEpochCurrent(epoch)) break
             val s = segments.optJSONObject(i) ?: continue
             val type = optNonNullString(s, "type")
             val data = s.optJSONObject("data") ?: JSONObject()
             when (type) {
                 "text" -> out.add(textElement(optNonNullString(data, "text")))
-                "at" -> out.add(atElement(data))
+                "at" -> out.add(atElement(data, epoch))
                 "face" -> {
                     val rawId = optNonNullString(data, "id").trim()
                     val faceId = rawId.toIntOrNull()
@@ -532,18 +530,18 @@ object MsgCodec {
                     else data.optInt("subType", 0)
                     out.add(
                         MediaBuilder.image(
-                            sourceOf(data, "image"),
+                            sourceOf(data, "image", epoch),
                             subType,
                             optNonNullString(data, "summary")
                         )
                     )
                 }
                 "record", "voice" -> out.add(
-                    MediaBuilder.record(sourceOf(data, "record"), data.optInt("duration", 0))
+                    MediaBuilder.record(sourceOf(data, "record", epoch), data.optInt("duration", 0))
                 )
-                "video" -> out.add(MediaBuilder.video(sourceOf(data, "video")))
+                "video" -> out.add(MediaBuilder.video(sourceOf(data, "video", epoch)))
                 "file" -> out.add(
-                    MediaBuilder.file(sourceOf(data, "file"), optNonNullString(data, "name"))
+                    MediaBuilder.file(sourceOf(data, "file", epoch), optNonNullString(data, "name"))
                 )
                 // 只能复用已存在的转发包(resId),新建转发包的上传在手表产品上被拒;见 ForwardCard
                 "forward" -> out.add(
@@ -562,7 +560,7 @@ object MsgCodec {
      * 而且**转发收到的媒体时会把原样的 `file` 名字回传回来** —— 那种情况下它既不是
      * URL 也不是本地路径,只有查 [MediaRefStore] 才认得出来。
      */
-    private fun sourceOf(data: JSONObject, kind: String): java.io.File {
+    private fun sourceOf(data: JSONObject, kind: String, epoch: Long): java.io.File {
         val spec = listOf("file", "url", "path", "src")
             .map { optNonNullString(data, it).trim() }
             .firstOrNull { it.isNotEmpty() }
@@ -575,7 +573,7 @@ object MsgCodec {
         val lookup = MediaRefStore.lookupFirst(
             listOf("file_id", "element_id", "uuid", "md5").map { optNonNullString(data, it).trim() } + spec
         )
-        if (lookup is MediaRefStore.Lookup.Hit) fromRef(lookup.ref)?.let { return it }
+        if (lookup is MediaRefStore.Lookup.Hit) fromRef(lookup.ref, epoch)?.let { return it }
         // `file` 是收到时的裸文件名,但表里查不到(重启后、被挤出,或重名有歧义):同一段里上游往往
         // 原样带着我们上报的 path / url,以前只看第一个非空键,直接报"本地文件不存在",有效的路径反而没用上。
         val path = optNonNullString(data, "path").trim()
@@ -601,7 +599,7 @@ object MsgCodec {
     }
 
     /** 表里查到的媒体 → 本地文件:已落地的优先,其次直链,最后让内核去下。记录不完整时返回 null,交给调用方继续回退。 */
-    private fun fromRef(ref: MediaRefStore.Ref): java.io.File? {
+    private fun fromRef(ref: MediaRefStore.Ref, epoch: Long): java.io.File? {
         if (ref.localPath.isNotEmpty()) {
             val f = java.io.File(ref.localPath)
             if (f.isFile && f.length() > 0L) return f
@@ -622,7 +620,8 @@ object MsgCodec {
                 ref.peerUid,
                 ref.msgId,
                 ref.elementId,
-                ref.localPath
+                ref.localPath,
+                expectedEpoch = epoch
             )
         }
         return null
@@ -641,7 +640,7 @@ object MsgCodec {
         return e
     }
 
-    private fun atElement(data: JSONObject): MsgElement {
+    private fun atElement(data: JSONObject, epoch: Long): MsgElement {
         val qq = optNonNullString(data, "qq").trim()
         val e = MsgElement()
         e.elementType = T_TEXT
@@ -654,7 +653,7 @@ object MsgCodec {
         } else {
             val uin = qq.toLongOrNull() ?: 0L
             if (uin <= 0) throw BadSegmentParam("at 的 qq 非法: $qq")
-            val uid = UinUidStore.uid(uin)
+            val uid = UinUidStore.uid(uin, epoch)
             if (uid.isEmpty()) throw BadSegmentParam("at 的 uid 未知: $qq")
             t.atType = AT_ONE
             t.atUid = uin
@@ -691,16 +690,15 @@ object MsgCodec {
 
     // ---------------- 事件组装 ----------------
 
-    /** MsgRecord → OneBot message 事件体(不含 post_type,调用方决定 message / message_sent)。 */
     /**
      * NT 的**私聊**记录不填 sendNickName,只有 peerName —— 直接用就会让所有私聊事件
      * 带着空昵称出去。注意 peerName 是"会话对端"的名字,自发消息里它是**收件人**,
      * 拿它当发件人昵称是错的,所以自发时不回退。
      */
-    private fun nickname(rec: MsgRecord, member: pico.onebot.kernel.GroupMemberCache.Member?): String {
-        if (rec.chatType == 2) return groupNickname(rec, member)
-        val selfUid = KernelGate.selfUid()
-        val isSelfRec = !rec.senderUid.isNullOrEmpty() && rec.senderUid == selfUid
+    private fun nickname(
+        rec: MsgRecord, member: pico.onebot.kernel.GroupMemberCache.Member?, isSelfRec: Boolean, epoch: Long
+    ): String {
+        if (rec.chatType == 2) return groupNickname(rec, member, epoch)
         val candidates = listOf(
             rec.sendNickName,
             rec.sendMemberName,
@@ -710,11 +708,11 @@ object MsgCodec {
         val direct = candidates.firstOrNull { !it.isNullOrEmpty() }
         if (direct != null) {
             // 逐条消息里的名字是弱来源:群名片不该盖掉好友备注,只在没值时补齐
-            NickStore.feedIfAbsent(rec.senderUid, direct)
+            NickStore.feedIfAbsent(rec.senderUid, direct, epoch)
             return direct
         }
         // 私聊记录三个名字字段全是空(peerName 也是)—— 只能回查好友表。
-        return NickStore.of(rec.senderUid)
+        return NickStore.of(rec.senderUid, epoch)
     }
 
     /**
@@ -726,11 +724,13 @@ object MsgCodec {
      * 现在名片放到最后:先用本群成员缓存里的昵称,再用任意群成员资料里见过的昵称
      * (都在 [pico.onebot.kernel.GroupMemberStore],首条消息可能还没查到),实在没有才拿名片顶上,至少不是空的。
      */
-    private fun groupNickname(rec: MsgRecord, member: pico.onebot.kernel.GroupMemberCache.Member?): String {
+    private fun groupNickname(
+        rec: MsgRecord, member: pico.onebot.kernel.GroupMemberCache.Member?, epoch: Long
+    ): String {
         val nick = rec.sendNickName
         if (!nick.isNullOrEmpty()) {
             // 只有记录里真实的昵称才配喂进去;群名片只对某个群成立,不能当昵称存
-            NickStore.feedIfAbsent(rec.senderUid, nick)
+            NickStore.feedIfAbsent(rec.senderUid, nick, epoch)
             return nick
         }
         member?.nick?.takeIf { it.isNotEmpty() }?.let { return it }
@@ -740,13 +740,18 @@ object MsgCodec {
         return listOf(rec.sendRemarkName, rec.sendMemberName).firstOrNull { !it.isNullOrEmpty() } ?: ""
     }
 
-    fun toMessageBody(rec: MsgRecord, expectedEpoch: Long? = null): JSONObject? {
-        if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return null
+    /** 实时事件和历史记录共用自发判定。内核可能只提供 UID 或只提供 UIN。 */
+    fun isSelfSent(rec: MsgRecord): Boolean =
+        (!rec.senderUid.isNullOrEmpty() && rec.senderUid == KernelGate.selfUid()) ||
+            (rec.senderUin > 0L && rec.senderUin == KernelGate.selfUin())
+
+    fun toMessageBody(rec: MsgRecord, expectedEpoch: Long, isSelf: Boolean = isSelfSent(rec)): JSONObject? {
+        if (!KernelGate.isEpochCurrent(expectedEpoch)) return null
         UinUidStore.feed(rec.senderUid, rec.senderUin, expectedEpoch = expectedEpoch)
         if (rec.chatType == 1) UinUidStore.feed(rec.peerUid, rec.peerUin, expectedEpoch = expectedEpoch)
 
         val segments = toSegments(rec.elements, rec, expectedEpoch = expectedEpoch)
-        if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return null
+        if (!KernelGate.isEpochCurrent(expectedEpoch)) return null
         if (segments.length() == 0) return null
         // senderUin 为 0 且 uid 映射还没热时,至少认得出"是我自己发的"或私聊对端,
         // 否则消息会带着 user_id=0 出去,上游框架无从判断甚至丢弃。
@@ -756,7 +761,7 @@ object MsgCodec {
                 val mapped = UinUidStore.uin(rec.senderUid, expectedEpoch)
                 when {
                     mapped > 0L -> mapped
-                    !rec.senderUid.isNullOrEmpty() && rec.senderUid == KernelGate.selfUid() -> KernelGate.selfUin()
+                    isSelf -> KernelGate.selfUin()
                     rec.chatType != 2 && rec.peerUin > 0L && !rec.senderUid.isNullOrEmpty() && rec.senderUid == rec.peerUid -> {
                         UinUidStore.feed(rec.senderUid, rec.peerUin, expectedEpoch = expectedEpoch)
                         rec.peerUin
@@ -769,24 +774,16 @@ object MsgCodec {
             }
         }
         val peerUin = if (rec.peerUin > 0) rec.peerUin else UinUidStore.uin(rec.peerUid, expectedEpoch)
-        if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return null
+        if (!KernelGate.isEpochCurrent(expectedEpoch)) return null
         // 自发消息在 onAddSendMsg 时就会经管线走到这里(report_self_message 默认开),那时的 msgSeq
         // 还是服务端未确认的占位值,可能恰好等于会话里另一条消息的真 seq;不能让它抢占 bySeq 索引,
         // 真 seq 由确认后的 updateSeq 补写(见 MsgIdStore.assign 的 seqUnconfirmed)。
-        val isSelfRec = !rec.senderUid.isNullOrEmpty() && rec.senderUid == KernelGate.selfUid()
-        val seqUnconfirmed =
-            isSelfRec && rec.sendStatus != pico.onebot.kernel.SendTracker.SEND_STATUS_OK
-        val entry = if (expectedEpoch != null) {
-            MsgIdStore.assignForEpoch(
-                rec.msgId, rec.msgSeq, rec.chatType, rec.peerUid ?: "", senderUin, rec.msgTime,
-                seqUnconfirmed = seqUnconfirmed, expectedEpoch = expectedEpoch
-            ) ?: return null
-        } else {
-            MsgIdStore.assign(
-                rec.msgId, rec.msgSeq, rec.chatType, rec.peerUid ?: "", senderUin, rec.msgTime,
-                seqUnconfirmed = seqUnconfirmed
-            )
-        }
+        val isSelfRec = isSelf || (senderUin > 0L && senderUin == KernelGate.selfUin())
+        val entry = MsgIdStore.assignForEpoch(
+            rec.msgId, rec.msgSeq, rec.chatType, rec.peerUid ?: "", senderUin, rec.msgTime,
+            seqUnconfirmed = isSelfRec && rec.sendStatus != pico.onebot.kernel.SendTracker.SEND_STATUS_OK,
+            expectedEpoch = expectedEpoch
+        ) ?: return null
 
         val body = JSONObject()
             .put("message_id", entry.messageId)
@@ -818,13 +815,13 @@ object MsgCodec {
         // 后台补到之后同一个人的下一条消息就是对的(见 GroupMemberStore)。
         val member = if (rec.chatType == 2) {
             val groupCode = rec.peerUid?.toLongOrNull() ?: peerUin
-            pico.onebot.kernel.GroupMemberStore.resolve(groupCode, rec.senderUid, senderUin)
+            pico.onebot.kernel.GroupMemberStore.resolve(groupCode, rec.senderUid, senderUin, expectedEpoch)
         } else {
             null
         }
         val sender = JSONObject()
             .put("user_id", senderUin)
-            .put("nickname", nickname(rec, member))
+            .put("nickname", nickname(rec, member, isSelfRec, expectedEpoch))
             .put("card", rec.sendMemberName ?: "")
         if (rec.chatType == 2) {
             sender.put("role", member?.role ?: pico.onebot.kernel.GroupMemberStore.ROLE_MEMBER)

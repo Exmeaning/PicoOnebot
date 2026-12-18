@@ -72,10 +72,10 @@ object UinUidStore {
 
     fun feed(uid: String?, uin: Long, persist: Boolean = true, expectedEpoch: Long? = null) {
         if (uid.isNullOrEmpty() || uin <= 0) return
-        if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
-        negUidMiss.remove(uid)
-        negUinMiss.remove(uin)
         val changed = synchronized(mapLock) {
+            if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return
+            negUidMiss.remove(uid)
+            negUinMiss.remove(uin)
             val oldUin = uidToUin[uid]
             if (oldUin != null && oldUin != uin && uinToUid[oldUin] == uid) {
                 uinToUid.remove(oldUin)
@@ -121,14 +121,15 @@ object UinUidStore {
             negUidMiss.remove(uid, failedAtNs)
         }
         misses.incrementAndGet()
-        val epoch = KernelGate.currentEpoch()
+        val epoch = expectedEpoch ?: KernelGate.currentEpoch()
         val svc = KernelGate.profileService() ?: return 0
+        if (!KernelGate.isEpochCurrent(epoch)) return 0
         return try {
             val map = svc.getUinByUid("", arrayListOf(uid))
             val uin = map?.get(uid) ?: 0L
-            if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return 0
+            if (!KernelGate.isEpochCurrent(epoch)) return 0
             if (uin > 0) {
-                feed(uid, uin, expectedEpoch = expectedEpoch)
+                feed(uid, uin, expectedEpoch = epoch)
             } else {
                 recordUidMiss(uid, System.nanoTime(), epoch)
             }
@@ -162,14 +163,15 @@ object UinUidStore {
             negUinMiss.remove(uin, failedAtNs)
         }
         misses.incrementAndGet()
-        val epoch = KernelGate.currentEpoch()
+        val epoch = expectedEpoch ?: KernelGate.currentEpoch()
         val svc = KernelGate.profileService() ?: return ""
+        if (!KernelGate.isEpochCurrent(epoch)) return ""
         return try {
             val map = svc.getUidByUin("", arrayListOf(uin))
             val uid = map?.get(uin) ?: ""
-            if (expectedEpoch != null && !KernelGate.isEpochCurrent(expectedEpoch)) return ""
+            if (!KernelGate.isEpochCurrent(epoch)) return ""
             if (uid.isNotEmpty()) {
-                feed(uid, uin, expectedEpoch = expectedEpoch)
+                feed(uid, uin, expectedEpoch = epoch)
             } else {
                 recordUinMiss(uin, System.nanoTime(), epoch)
             }
