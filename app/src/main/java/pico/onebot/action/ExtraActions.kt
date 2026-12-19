@@ -33,6 +33,10 @@ object ExtraActions {
 
         ActionRouter.registerSession("_get_group_notice", ::groupNotices)
         ActionRouter.registerSession("fetch_custom_face", ::favEmoji)
+        ActionRouter.registerSession("fetch_custom_face_detail", ::favEmojiDetail)
+        ActionRouter.registerSession("add_custom_face", ::addFavEmoji)
+        ActionRouter.registerSession("delete_custom_face", ::deleteFavEmoji)
+        ActionRouter.registerSession("set_custom_face_desc", ::setFavEmojiDesc)
 
         ActionRouter.registerSession("set_group_ban", ::groupBan)
         ActionRouter.registerSession("set_group_card", ::groupCard)
@@ -47,6 +51,17 @@ object ExtraActions {
 
         ActionRouter.registerSession("get_friends_with_category", ::friendsWithCategory)
         ActionRouter.registerSession("get_recent_contact", ::recentContacts)
+
+        ActionRouter.registerSession("get_cookies", ::getCookies)
+        ActionRouter.registerSession("get_group_root_files", ::groupRootFiles)
+        ActionRouter.registerSession("get_group_files_by_folder", ::groupFolderFiles)
+        ActionRouter.registerSession("search_group_files", ::searchGroupFiles)
+        ActionRouter.registerSession("get_essence_msg_list", ::groupEssence)
+        ActionRouter.registerSession("get_group_honor_info", ::groupHonorInfo)
+        ActionRouter.registerSession("get_group_system_msg", ::groupSystemMsg)
+        ActionRouter.registerSession("set_group_whole_ban", ::groupWholeBan)
+        ActionRouter.registerSession("_send_group_notice", ::sendGroupNotice)
+        ActionRouter.registerSession("_del_group_notice", ::deleteGroupNotice)
     }
 
     // ---------------- helpers ----------------
@@ -249,10 +264,125 @@ object ExtraActions {
                     .put("publish_time", feed.createTime)
                     .put("time", feed.createTime)
                     .put("feed_id", feed.feedsId ?: "")
+                    .put("notice_id", feed.feedsId ?: "")
                     .put("message", message)
             )
         }
         return Ob.ok(feeds)
+    }
+
+    // ---------------- group bulletin write ----------------
+
+    private fun groupPskey(label: String): String {
+        return try {
+            QunWeb.credentials("qun.qq.com").pskey
+        } catch (t: Throwable) {
+            throw IllegalStateException("$label: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /** gocq 扩展 `_send_group_notice`：文本 + pinned，image 可传 HTTP(S) URL 或本地文件路径。 */
+    private fun sendGroupNotice(p: JSONObject, epoch: Long): JSONObject {
+        val label = "_send_group_notice"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val content = str(p, "content").trim()
+        if (content.isEmpty()) return bad("content 缺失或非法")
+        val image = str(p, "image").trim()
+        val pinned = when (val raw = p.opt("pinned")) {
+            null -> 0
+            is Boolean -> if (raw) 1 else 0
+            else -> JsonParamRules.strictLong(raw)?.toInt()?.takeIf { it in 0..1 }
+                ?: return bad("pinned 必须是 0/1 或布尔值")
+        }
+        val pskey = try { groupPskey(label) } catch (t: Throwable) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, t.message ?: "$label: 拿不到 pskey")
+        }
+        if (pskey.isBlank()) return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 拿不到 qun.qq.com pskey")
+        val req = GroupBulletinPublishReq().apply {
+            text = content
+            this.pinned = pinned
+        }
+        var tempFile: java.io.File? = null
+        try {
+            if (image.isNotEmpty()) {
+                val file = if (image.startsWith("http://") || image.startsWith("https://")) {
+                    downloadNoticeImage(image).also { tempFile = it }
+                } else {
+                    java.io.File(image).takeIf { it.isFile } ?: return bad("image 文件不存在: $image")
+                }
+                val uploaded = awaitKernel<GroupBulletinPicInfo?>(epoch) { promise ->
+                    svc.uploadGroupBulletinPic(groupId, pskey, file.absolutePath, IUploadGroupBulletinPicCallback { code, msg, pic ->
+                        promise.resolve(KernelResult(code, msg ?: "", pic))
+                    })
+                }
+                if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+                kernelError(label, uploaded)?.let { return it }
+                req.picInfo = uploaded?.value ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 图片上传没有返回 picInfo")
+            }
+            val result = awaitKernel<Unit>(epoch) { promise ->
+                svc.publishGroupBulletin(groupId, pskey, req, IOperateCallback { code, msg ->
+                    promise.resolve(KernelResult(code, msg ?: "", null))
+                })
+            }
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            kernelError(label, result)?.let { return it }
+            return Ob.ok()
+        } finally {
+            runCatching { tempFile?.delete() }
+        }
+    }
+
+    private fun downloadNoticeImage(url: String): java.io.File {
+        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection)
+        try {
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 20_000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (conn.responseCode !in 200..299) throw IllegalStateException("下载公告图片 HTTP ${conn.responseCode}")
+            val contentType = conn.contentType ?: ""
+            val suffix = when {
+                contentType.contains("png", true) -> ".png"
+                contentType.contains("webp", true) -> ".webp"
+                contentType.contains("gif", true) -> ".gif"
+                else -> ".jpg"
+            }
+            val file = java.io.File.createTempFile("pico_bulletin_", suffix)
+            conn.inputStream.use { input -> file.outputStream().use { output -> input.copyTo(output) } }
+            if (file.length() <= 0L || file.length() > 20L * 1024 * 1024) {
+                file.delete()
+                throw IllegalStateException("公告图片为空或超过 20MB")
+            }
+            return file
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** gocq 扩展 `_del_group_notice`：按 feedId 删除群公告。 */
+    private fun deleteGroupNotice(p: JSONObject, epoch: Long): JSONObject {
+        val label = "_del_group_notice"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val noticeId = str(p, "notice_id").trim()
+        if (noticeId.isEmpty()) return bad("notice_id 缺失或非法")
+        val pskey = try { groupPskey(label) } catch (t: Throwable) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, t.message ?: "$label: 拿不到 pskey")
+        }
+        if (pskey.isBlank()) return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 拿不到 qun.qq.com pskey")
+        val result = awaitKernel<Unit>(epoch) { promise ->
+            svc.deleteGroupBulletin(groupId, pskey, noticeId, IOperateCallback { code, msg ->
+                promise.resolve(KernelResult(code, msg ?: "", null))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        return Ob.ok()
     }
 
     private fun favEmoji(p: JSONObject, epoch: Long): JSONObject {
@@ -273,6 +403,135 @@ object ExtraActions {
             if (!url.isNullOrEmpty()) urls.put(url)
         }
         return Ob.ok(urls)
+    }
+
+    /** NapCat 扩展：返回收藏表情的 resId/md5/emojiId 等可操作 ID。 */
+    private fun favEmojiDetail(p: JSONObject, epoch: Long): JSONObject {
+        val label = "fetch_custom_face_detail"
+        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val count = JsonParamRules.long(p, "count", 500L)?.toInt()?.takeIf { it in 1..1000 }
+            ?: return bad("count 必须是 1..1000 的整数")
+        val result = awaitKernel<ArrayList<CustomEmotionData>>(epoch) { promise ->
+            svc.fetchFavEmojiList("", count, true, true, IFetchFavEmojiListCallback { code, msg, list ->
+                promise.resolve(KernelResult(code, msg ?: "", list))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        val out = JSONArray()
+        for (emoji in result?.value ?: ArrayList()) {
+            out.put(
+                JSONObject()
+                    .put("emoji_id", emoji.emoId)
+                    .put("res_id", emoji.resId ?: "")
+                    .put("md5", emoji.md5 ?: "")
+                    .put("desc", emoji.desc ?: "")
+                    .put("url", emoji.url ?: "")
+                    .put("path", emoji.emoPath ?: "")
+                    .put("e_id", emoji.eId ?: "")
+                    .put("ep_id", emoji.epId ?: "")
+                    .put("mark_face", emoji.isMarkFace)
+            )
+        }
+        return Ob.ok(out)
+    }
+
+    /** NapCat 扩展：file 可为 HTTP(S) URL 或本机文件路径；返回 emoji_id。 */
+    private fun addFavEmoji(p: JSONObject, epoch: Long): JSONObject {
+        val label = "add_custom_face"
+        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val spec = str(p, "file").trim()
+        if (spec.isEmpty()) return bad("file 缺失或非法")
+        var tempFile: java.io.File? = null
+        try {
+            val file = if (spec.startsWith("http://") || spec.startsWith("https://")) {
+                downloadNoticeImage(spec).also { tempFile = it }
+            } else {
+                java.io.File(spec).takeIf { it.isFile } ?: return bad("file 文件不存在: $spec")
+            }
+            val md5 = p.optString("md5", "").trim().ifEmpty {
+                java.security.MessageDigest.getInstance("MD5")
+                    .digest(file.readBytes())
+                    .joinToString("") { "%02x".format(it) }
+            }
+            val req = AddFavEmojiReq().apply {
+                emojiId = p.optString("emoji_id", "")
+                packageId = JsonParamRules.long(p, "package_id", 0L)?.toInt() ?: 0
+                emojiPath = file.absolutePath
+                fileName = p.optString("file_name", "").ifEmpty { file.name }
+                fileSize = JsonParamRules.long(p, "file_size", file.length()) ?: file.length()
+                this.md5 = md5
+                isMarkFace = JsonParamRules.bool(p, "is_mark_face", false) ?: false
+                isOrigin = JsonParamRules.bool(p, "is_origin", true) ?: true
+            }
+            val result = awaitKernel<Int>(epoch) { promise ->
+                svc.addFavEmoji(req, IAddFavEmojiCallback { code, msg, emojiId ->
+                    promise.resolve(KernelResult(code, msg ?: "", emojiId))
+                })
+            }
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            kernelError(label, result)?.let { return it }
+            return Ob.ok(JSONObject().put("emoji_id", result?.value ?: 0))
+        } catch (t: Throwable) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        } finally {
+            runCatching { tempFile?.delete() }
+        }
+    }
+
+    /** NapCat 扩展：按 res_id/id/ids 删除收藏表情；不传 md5（md5 不能直接删除）。 */
+    private fun deleteFavEmoji(p: JSONObject, epoch: Long): JSONObject {
+        val label = "delete_custom_face"
+        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val ids = LinkedHashSet<String>()
+        fun addId(raw: Any?) {
+            when (raw) {
+                is String -> if (raw.isNotBlank()) ids.add(raw.trim())
+                is JSONArray -> for (i in 0 until raw.length()) {
+                    val v = raw.opt(i); if (v is String && v.isNotBlank()) ids.add(v.trim())
+                }
+                is Number -> ids.add(raw.toString())
+            }
+        }
+        addId(p.opt("ids")); addId(p.opt("res_id")); addId(p.opt("id"))
+        if (ids.isEmpty()) return bad("res_id 或 ids 必填")
+        val result = awaitKernel<Unit>(epoch) { promise ->
+            svc.deleteFavEmoji(ArrayList(ids), IOperateCallback { code, msg ->
+                promise.resolve(KernelResult(code, msg ?: "", null))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        return Ob.ok()
+    }
+
+    private fun setFavEmojiDesc(p: JSONObject, epoch: Long): JSONObject {
+        val label = "set_custom_face_desc"
+        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val emojiId = JsonParamRules.strictLong(p.opt("emoji_id"))?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }
+            ?: return bad("emoji_id 非法")
+        val resId = str(p, "res_id").trim()
+        val md5 = str(p, "md5").trim()
+        val desc = str(p, "desc")
+        if (resId.isEmpty() || md5.isEmpty()) return bad("res_id/md5 缺失或非法")
+        val info = EmojiDescInfo().apply {
+            this.emojiId = emojiId.toInt()
+            this.resId = resId
+            this.md5 = md5
+            this.desc = desc
+        }
+        val result = awaitKernel<ArrayList<EmojiDescInfo>>(epoch) { promise ->
+            svc.modifyFavEmojiDesc(arrayListOf(info), IModifyFavEmojiDescCallback { code, msg, list ->
+                promise.resolve(KernelResult(code, msg ?: "", list))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        return Ob.ok(JSONObject().put("updated", result?.value?.size ?: 0))
     }
 
     // ---------------- account / friends / recent ----------------
@@ -548,6 +807,251 @@ object ExtraActions {
                 }
             )
         }
+        kernelError(label, result)?.let { return it }
+        return Ob.ok()
+    }
+
+    // ---------------- Web cookies / group files ----------------
+
+    /** 常见扩展 `get_cookies`：返回一个 QQ Web 域名的 cookies 与 bkn。 */
+    private fun getCookies(p: JSONObject, epoch: Long): JSONObject {
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("get_cookies")
+        var domain = p.optString("domain", "qun.qq.com").trim().lowercase().removePrefix(".")
+        if (domain.isEmpty()) domain = "qun.qq.com"
+        if (domain != "qq.com" && !domain.endsWith(".qq.com")) {
+            return bad("domain 必须是 qq.com 或其子域名")
+        }
+        return try {
+            val credentials = QunWeb.credentials(domain)
+            Ob.ok(JSONObject().put("cookies", credentials.cookies).put("bkn", credentials.bkn))
+        } catch (t: Throwable) {
+            Ob.failed(Ob.RC_KERNEL_ERROR, "get_cookies: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    private fun groupRootFiles(p: JSONObject, epoch: Long): JSONObject =
+        groupFilesWeb(p, epoch, root = true)
+
+    private fun groupFolderFiles(p: JSONObject, epoch: Long): JSONObject =
+        groupFilesWeb(p, epoch, root = false)
+
+    private fun searchGroupFiles(p: JSONObject, epoch: Long): JSONObject {
+        val label = "search_group_files"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val keyword = p.optString("keyword", p.optString("key_word", "")).trim()
+        if (keyword.isEmpty()) return bad("keyword 缺失或非法")
+        val count = JsonParamRules.long(p, "count", 10L)?.toInt()?.takeIf { it in 1..100 }
+            ?: return bad("count 必须是 1..100 的整数")
+        return try {
+            val result = QunWeb.searchGroupFiles(groupId, keyword, count)
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            Ob.ok(result)
+        } catch (t: Throwable) {
+            Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /**
+     * `get_group_root_files` / `get_group_files_by_folder` 的 Web 实现。
+     *
+     * watch 的 getGroupFileList 内核命令被产品权限拒绝，但 pan.qun.qq.com 的
+     * Web CGI 用 cookies/bkn 可以正常返回列表（实机验证）。
+     */
+    private fun groupFilesWeb(p: JSONObject, epoch: Long, root: Boolean): JSONObject {
+        val label = if (root) "get_group_root_files" else "get_group_files_by_folder"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val folderId = if (root) "/" else str(p, "folder_id").trim()
+        if (!root && folderId.isEmpty()) return bad("folder_id 缺失或非法")
+        val start = JsonParamRules.long(p, "start_index", 0L)
+            ?.takeIf { it in 0L..Int.MAX_VALUE.toLong() }?.toInt()
+            ?: return bad("start_index 非法")
+        val count = JsonParamRules.long(p, "count", 50L)?.toInt()
+            ?.takeIf { it in 1..100 }
+            ?: return bad("count 必须是 1..100 的整数")
+        return try {
+            val result = QunWeb.groupFiles(groupId, folderId, start, count)
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            Ob.ok(result)
+        } catch (t: Throwable) {
+            Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /**
+     * go-cqhttp / Stapxs 的 `get_essence_msg_list`。
+     *
+     * fetchGroupEssenceList 的 pskey 不是 cookies，而是 qun.qq.com 的 domain pskey；
+     * 实机空列表返回 code=0。这里按 NapCat 的响应字段名做映射。
+     */
+    private fun groupEssence(p: JSONObject, epoch: Long): JSONObject {
+        val label = "get_essence_msg_list"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val pskey = try {
+            QunWeb.credentials("qun.qq.com").pskey
+        } catch (t: Throwable) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        }
+        if (pskey.isBlank()) return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 拿不到 qun.qq.com pskey")
+        val req = FetchGroupEssenceListReq()
+        req.groupCode = groupId
+        req.pageStart = 0
+        req.pageLimit = p.optInt("count", 50).coerceIn(1, 300)
+        val result = awaitKernel<FetchGroupEssenceListRsp>(epoch) { promise ->
+            svc.fetchGroupEssenceList(req, pskey, IFetchGroupEssenceListCallback { code, msg, rsp ->
+                promise.resolve(KernelResult(code, msg ?: "", rsp))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        val rsp = result?.value ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 内核没有返回数据")
+        val out = JSONArray()
+        for (m in rsp.msgList ?: ArrayList()) {
+            val content = JSONArray()
+            for (part in m.msgContent ?: ArrayList()) {
+                when {
+                    !part.text.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "text").put("data", JSONObject().put("text", part.text))
+                    )
+                    !part.imageUrl.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "image").put(
+                            "data",
+                            JSONObject().put("file", "").put("url", part.imageUrl)
+                        )
+                    )
+                    !part.fileId.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "file").put(
+                            "data",
+                            JSONObject().put("file", part.fileId).put("name", part.fileName ?: "")
+                        )
+                    )
+                    !part.faceText.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "text").put(
+                            "data",
+                            JSONObject().put("text", part.faceText)
+                        )
+                    )
+                    !part.shareUrl.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "text").put(
+                            "data",
+                            JSONObject().put("text", listOf(part.shareTitle, part.shareSummary, part.shareUrl)
+                                .filterNotNull().filter { it.isNotBlank() }.joinToString(" "))
+                        )
+                    )
+                }
+            }
+            out.put(
+                JSONObject()
+                    .put("msg_seq", m.msgSeq)
+                    .put("msg_random", m.msgRandom)
+                    .put("sender_id", m.senderUin)
+                    .put("sender_nick", m.senderNick ?: "")
+                    .put("sender_time", m.senderTime)
+                    .put("operator_id", m.addDigestUin)
+                    .put("operator_nick", m.addDigestNick ?: "")
+                    .put("operator_time", m.addDigestTime)
+                    .put("content", content)
+            )
+        }
+        return Ob.ok(out)
+    }
+
+    /** gocq 标准 `get_group_honor_info` 的 Web 实现（kernel 版本在 watch 上被 -10122 拒绝）。 */
+    private fun groupHonorInfo(p: JSONObject, epoch: Long): JSONObject {
+        val label = "get_group_honor_info"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val type = p.optString("type", "all").trim().lowercase().ifEmpty { "all" }
+        if (type !in setOf("all", "talkative", "performer", "legend", "emotion", "strong_newbie")) {
+            return bad("type 非法")
+        }
+        return try {
+            val result = QunWeb.groupHonorInfo(groupId, type)
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            Ob.ok(result)
+        } catch (t: Throwable) {
+            Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /**
+     * gocq/NapCat 标准 `get_group_system_msg`。
+     *
+     * watch 的 fetchGroupNotify 只给 IOperateCallback，结果靠 listener 推送；
+     * getSingleScreenNotifiesV2 则有带 ArrayList<GroupNotifyMsg> 的直接回调，
+     * 等价拿到同一批 GroupNotifyMsg，且不用另建监听缓存。
+     */
+    private fun groupSystemMsg(p: JSONObject, epoch: Long): JSONObject {
+        val label = "get_group_system_msg"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val count = JsonParamRules.long(p, "count", 50L)?.toInt()?.takeIf { it in 1..100 }
+            ?: return bad("count 必须是 1..100 的整数")
+        val result = awaitKernel<ArrayList<GroupNotifyMsg>>(epoch) { promise ->
+            svc.getSingleScreenNotifiesV2(
+                false,
+                0L,
+                count,
+                0,
+                IGetGroupSingleScreenNotifiesCallback { _, _, _, messages, _ ->
+                    promise.resolve(KernelResult(0, "", messages))
+                }
+            )
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        val messages = result?.value ?: ArrayList()
+        val invited = JSONArray()
+        val joins = JSONArray()
+        for (m in messages) {
+            val common = JSONObject()
+                .put("request_id", m.seq)
+                .put("invitor_uin", UinUidStore.uin(m.user1?.uid ?: "", epoch))
+                .put("invitor_nick", m.user1?.nickName ?: "")
+                .put("group_id", m.group?.groupCode ?: 0L)
+                .put("message", m.postscript ?: "")
+                .put("group_name", m.group?.groupName ?: "")
+                .put("checked", m.status != GroupNotifyMsgStatus.KUNHANDLE)
+                .put("actor", UinUidStore.uin(m.user2?.uid ?: "", epoch))
+                .put("requester_nick", m.user1?.nickName ?: "")
+            when (m.type) {
+                GroupNotifyMsgType.INVITEDBYMEMBER -> invited.put(common)
+                GroupNotifyMsgType.REQUESTJOINNEEDADMINISTRATORPASS -> joins.put(common)
+                else -> {}
+            }
+        }
+        return Ob.ok(
+            JSONObject()
+                .put("invited_requests", invited)
+                .put("InvitedRequest", invited)
+                .put("join_requests", joins)
+        )
+    }
+
+    // ---------------- whole group ban ----------------
+
+    /** OneBot 11 `set_group_whole_ban`，对应 watch 内核的 setGroupShutUp（实测可用）。 */
+    private fun groupWholeBan(p: JSONObject, epoch: Long): JSONObject {
+        val label = "set_group_whole_ban"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        if (!p.has("enable")) return bad("enable 缺失")
+        val enable = JsonParamRules.strictBool(p.opt("enable")) ?: return bad("enable 必须是布尔值")
+        val result = awaitKernel<Unit>(epoch) { promise ->
+            svc.setGroupShutUp(groupId, enable, IOperateCallback { code, msg ->
+                promise.resolve(KernelResult(code, msg ?: "", null))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
         kernelError(label, result)?.let { return it }
         return Ob.ok()
     }
