@@ -47,6 +47,12 @@ object ExtraActions {
 
         ActionRouter.registerSession("get_friends_with_category", ::friendsWithCategory)
         ActionRouter.registerSession("get_recent_contact", ::recentContacts)
+
+        ActionRouter.registerSession("get_cookies", ::getCookies)
+        ActionRouter.registerSession("get_group_root_files", ::groupRootFiles)
+        ActionRouter.registerSession("get_group_files_by_folder", ::groupFolderFiles)
+        ActionRouter.registerSession("get_essence_msg_list", ::groupEssence)
+        ActionRouter.registerSession("set_group_whole_ban", ::groupWholeBan)
     }
 
     // ---------------- helpers ----------------
@@ -548,6 +554,160 @@ object ExtraActions {
                 }
             )
         }
+        kernelError(label, result)?.let { return it }
+        return Ob.ok()
+    }
+
+    // ---------------- Web cookies / group files ----------------
+
+    /** 常见扩展 `get_cookies`：返回一个 QQ Web 域名的 cookies 与 bkn。 */
+    private fun getCookies(p: JSONObject, epoch: Long): JSONObject {
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("get_cookies")
+        var domain = p.optString("domain", "qun.qq.com").trim().lowercase().removePrefix(".")
+        if (domain.isEmpty()) domain = "qun.qq.com"
+        if (domain != "qq.com" && !domain.endsWith(".qq.com")) {
+            return bad("domain 必须是 qq.com 或其子域名")
+        }
+        return try {
+            val credentials = QunWeb.credentials(domain)
+            Ob.ok(JSONObject().put("cookies", credentials.cookies).put("bkn", credentials.bkn))
+        } catch (t: Throwable) {
+            Ob.failed(Ob.RC_KERNEL_ERROR, "get_cookies: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    private fun groupRootFiles(p: JSONObject, epoch: Long): JSONObject =
+        groupFilesWeb(p, epoch, root = true)
+
+    private fun groupFolderFiles(p: JSONObject, epoch: Long): JSONObject =
+        groupFilesWeb(p, epoch, root = false)
+
+    /**
+     * `get_group_root_files` / `get_group_files_by_folder` 的 Web 实现。
+     *
+     * watch 的 getGroupFileList 内核命令被产品权限拒绝，但 pan.qun.qq.com 的
+     * Web CGI 用 cookies/bkn 可以正常返回列表（实机验证）。
+     */
+    private fun groupFilesWeb(p: JSONObject, epoch: Long, root: Boolean): JSONObject {
+        val label = if (root) "get_group_root_files" else "get_group_files_by_folder"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val folderId = if (root) "/" else str(p, "folder_id").trim()
+        if (!root && folderId.isEmpty()) return bad("folder_id 缺失或非法")
+        val start = JsonParamRules.long(p, "start_index", 0L)
+            ?.takeIf { it in 0L..Int.MAX_VALUE.toLong() }?.toInt()
+            ?: return bad("start_index 非法")
+        val count = JsonParamRules.long(p, "count", 50L)?.toInt()
+            ?.takeIf { it in 1..100 }
+            ?: return bad("count 必须是 1..100 的整数")
+        return try {
+            val result = QunWeb.groupFiles(groupId, folderId, start, count)
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            Ob.ok(result)
+        } catch (t: Throwable) {
+            Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /**
+     * go-cqhttp / Stapxs 的 `get_essence_msg_list`。
+     *
+     * fetchGroupEssenceList 的 pskey 不是 cookies，而是 qun.qq.com 的 domain pskey；
+     * 实机空列表返回 code=0。这里按 NapCat 的响应字段名做映射。
+     */
+    private fun groupEssence(p: JSONObject, epoch: Long): JSONObject {
+        val label = "get_essence_msg_list"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val pskey = try {
+            QunWeb.credentials("qun.qq.com").pskey
+        } catch (t: Throwable) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        }
+        if (pskey.isBlank()) return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 拿不到 qun.qq.com pskey")
+        val req = FetchGroupEssenceListReq()
+        req.groupCode = groupId
+        req.pageStart = 0
+        req.pageLimit = p.optInt("count", 50).coerceIn(1, 300)
+        val result = awaitKernel<FetchGroupEssenceListRsp>(epoch) { promise ->
+            svc.fetchGroupEssenceList(req, pskey, IFetchGroupEssenceListCallback { code, msg, rsp ->
+                promise.resolve(KernelResult(code, msg ?: "", rsp))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        val rsp = result?.value ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 内核没有返回数据")
+        val out = JSONArray()
+        for (m in rsp.msgList ?: ArrayList()) {
+            val content = JSONArray()
+            for (part in m.msgContent ?: ArrayList()) {
+                when {
+                    !part.text.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "text").put("data", JSONObject().put("text", part.text))
+                    )
+                    !part.imageUrl.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "image").put(
+                            "data",
+                            JSONObject().put("file", "").put("url", part.imageUrl)
+                        )
+                    )
+                    !part.fileId.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "file").put(
+                            "data",
+                            JSONObject().put("file", part.fileId).put("name", part.fileName ?: "")
+                        )
+                    )
+                    !part.faceText.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "text").put(
+                            "data",
+                            JSONObject().put("text", part.faceText)
+                        )
+                    )
+                    !part.shareUrl.isNullOrEmpty() -> content.put(
+                        JSONObject().put("type", "text").put(
+                            "data",
+                            JSONObject().put("text", listOf(part.shareTitle, part.shareSummary, part.shareUrl)
+                                .filterNotNull().filter { it.isNotBlank() }.joinToString(" "))
+                        )
+                    )
+                }
+            }
+            out.put(
+                JSONObject()
+                    .put("msg_seq", m.msgSeq)
+                    .put("msg_random", m.msgRandom)
+                    .put("sender_id", m.senderUin)
+                    .put("sender_nick", m.senderNick ?: "")
+                    .put("sender_time", m.senderTime)
+                    .put("operator_id", m.addDigestUin)
+                    .put("operator_nick", m.addDigestNick ?: "")
+                    .put("operator_time", m.addDigestTime)
+                    .put("content", content)
+            )
+        }
+        return Ob.ok(out)
+    }
+
+    // ---------------- whole group ban ----------------
+
+    /** OneBot 11 `set_group_whole_ban`，对应 watch 内核的 setGroupShutUp（实测可用）。 */
+    private fun groupWholeBan(p: JSONObject, epoch: Long): JSONObject {
+        val label = "set_group_whole_ban"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        if (!p.has("enable")) return bad("enable 缺失")
+        val enable = JsonParamRules.strictBool(p.opt("enable")) ?: return bad("enable 必须是布尔值")
+        val result = awaitKernel<Unit>(epoch) { promise ->
+            svc.setGroupShutUp(groupId, enable, IOperateCallback { code, msg ->
+                promise.resolve(KernelResult(code, msg ?: "", null))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
         kernelError(label, result)?.let { return it }
         return Ob.ok()
     }
