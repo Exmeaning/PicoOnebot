@@ -51,7 +51,9 @@ object ExtraActions {
         ActionRouter.registerSession("get_cookies", ::getCookies)
         ActionRouter.registerSession("get_group_root_files", ::groupRootFiles)
         ActionRouter.registerSession("get_group_files_by_folder", ::groupFolderFiles)
+        ActionRouter.registerSession("search_group_files", ::searchGroupFiles)
         ActionRouter.registerSession("get_essence_msg_list", ::groupEssence)
+        ActionRouter.registerSession("get_group_honor_info", ::groupHonorInfo)
         ActionRouter.registerSession("set_group_whole_ban", ::groupWholeBan)
         ActionRouter.registerSession("_send_group_notice", ::sendGroupNotice)
         ActionRouter.registerSession("_del_group_notice", ::deleteGroupNotice)
@@ -654,6 +656,24 @@ object ExtraActions {
     private fun groupFolderFiles(p: JSONObject, epoch: Long): JSONObject =
         groupFilesWeb(p, epoch, root = false)
 
+    private fun searchGroupFiles(p: JSONObject, epoch: Long): JSONObject {
+        val label = "search_group_files"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val keyword = p.optString("keyword", p.optString("key_word", "")).trim()
+        if (keyword.isEmpty()) return bad("keyword 缺失或非法")
+        val count = JsonParamRules.long(p, "count", 10L)?.toInt()?.takeIf { it in 1..100 }
+            ?: return bad("count 必须是 1..100 的整数")
+        return try {
+            val result = QunWeb.searchGroupFiles(groupId, keyword, count)
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            Ob.ok(result)
+        } catch (t: Throwable) {
+            Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
     /**
      * `get_group_root_files` / `get_group_files_by_folder` 的 Web 实现。
      *
@@ -761,6 +781,25 @@ object ExtraActions {
             )
         }
         return Ob.ok(out)
+    }
+
+    /** gocq 标准 `get_group_honor_info` 的 Web 实现（kernel 版本在 watch 上被 -10122 拒绝）。 */
+    private fun groupHonorInfo(p: JSONObject, epoch: Long): JSONObject {
+        val label = "get_group_honor_info"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val type = p.optString("type", "all").trim().lowercase().ifEmpty { "all" }
+        if (type !in setOf("all", "talkative", "performer", "legend", "emotion", "strong_newbie")) {
+            return bad("type 非法")
+        }
+        return try {
+            val result = QunWeb.groupHonorInfo(groupId, type)
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            Ob.ok(result)
+        } catch (t: Throwable) {
+            Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        }
     }
 
     // ---------------- whole group ban ----------------
