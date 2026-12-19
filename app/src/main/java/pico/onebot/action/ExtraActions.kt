@@ -54,6 +54,7 @@ object ExtraActions {
         ActionRouter.registerSession("search_group_files", ::searchGroupFiles)
         ActionRouter.registerSession("get_essence_msg_list", ::groupEssence)
         ActionRouter.registerSession("get_group_honor_info", ::groupHonorInfo)
+        ActionRouter.registerSession("get_group_system_msg", ::groupSystemMsg)
         ActionRouter.registerSession("set_group_whole_ban", ::groupWholeBan)
         ActionRouter.registerSession("_send_group_notice", ::sendGroupNotice)
         ActionRouter.registerSession("_del_group_notice", ::deleteGroupNotice)
@@ -276,7 +277,7 @@ object ExtraActions {
         }
     }
 
-    /** gocq 扩展 `_send_group_notice`；当前只支持文本 + pinned，图片公告尚未接入。 */
+    /** gocq 扩展 `_send_group_notice`：文本 + pinned，image 可传 HTTP(S) URL 或本地文件路径。 */
     private fun sendGroupNotice(p: JSONObject, epoch: Long): JSONObject {
         val label = "_send_group_notice"
         if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
@@ -285,9 +286,7 @@ object ExtraActions {
         if (groupId <= 0L) return bad("group_id 缺失或非法")
         val content = str(p, "content").trim()
         if (content.isEmpty()) return bad("content 缺失或非法")
-        if (str(p, "image").isNotBlank()) {
-            return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 图片公告当前未接入（uploadGroupBulletinPic 未验证）")
-        }
+        val image = str(p, "image").trim()
         val pinned = when (val raw = p.opt("pinned")) {
             null -> 0
             is Boolean -> if (raw) 1 else 0
@@ -302,14 +301,61 @@ object ExtraActions {
             text = content
             this.pinned = pinned
         }
-        val result = awaitKernel<Unit>(epoch) { promise ->
-            svc.publishGroupBulletin(groupId, pskey, req, IOperateCallback { code, msg ->
-                promise.resolve(KernelResult(code, msg ?: "", null))
-            })
+        var tempFile: java.io.File? = null
+        try {
+            if (image.isNotEmpty()) {
+                val file = if (image.startsWith("http://") || image.startsWith("https://")) {
+                    downloadNoticeImage(image).also { tempFile = it }
+                } else {
+                    java.io.File(image).takeIf { it.isFile } ?: return bad("image 文件不存在: $image")
+                }
+                val uploaded = awaitKernel<GroupBulletinPicInfo?>(epoch) { promise ->
+                    svc.uploadGroupBulletinPic(groupId, pskey, file.absolutePath, IUploadGroupBulletinPicCallback { code, msg, pic ->
+                        promise.resolve(KernelResult(code, msg ?: "", pic))
+                    })
+                }
+                if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+                kernelError(label, uploaded)?.let { return it }
+                req.picInfo = uploaded?.value ?: return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 图片上传没有返回 picInfo")
+            }
+            val result = awaitKernel<Unit>(epoch) { promise ->
+                svc.publishGroupBulletin(groupId, pskey, req, IOperateCallback { code, msg ->
+                    promise.resolve(KernelResult(code, msg ?: "", null))
+                })
+            }
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            kernelError(label, result)?.let { return it }
+            return Ob.ok()
+        } finally {
+            runCatching { tempFile?.delete() }
         }
-        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
-        kernelError(label, result)?.let { return it }
-        return Ob.ok()
+    }
+
+    private fun downloadNoticeImage(url: String): java.io.File {
+        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection)
+        try {
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 20_000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (conn.responseCode !in 200..299) throw IllegalStateException("下载公告图片 HTTP ${conn.responseCode}")
+            val contentType = conn.contentType ?: ""
+            val suffix = when {
+                contentType.contains("png", true) -> ".png"
+                contentType.contains("webp", true) -> ".webp"
+                contentType.contains("gif", true) -> ".gif"
+                else -> ".jpg"
+            }
+            val file = java.io.File.createTempFile("pico_bulletin_", suffix)
+            conn.inputStream.use { input -> file.outputStream().use { output -> input.copyTo(output) } }
+            if (file.length() <= 0L || file.length() > 20L * 1024 * 1024) {
+                file.delete()
+                throw IllegalStateException("公告图片为空或超过 20MB")
+            }
+            return file
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /** gocq 扩展 `_del_group_notice`：按 feedId 删除群公告。 */
@@ -800,6 +846,60 @@ object ExtraActions {
         } catch (t: Throwable) {
             Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
         }
+    }
+
+    /**
+     * gocq/NapCat 标准 `get_group_system_msg`。
+     *
+     * watch 的 fetchGroupNotify 只给 IOperateCallback，结果靠 listener 推送；
+     * getSingleScreenNotifiesV2 则有带 ArrayList<GroupNotifyMsg> 的直接回调，
+     * 等价拿到同一批 GroupNotifyMsg，且不用另建监听缓存。
+     */
+    private fun groupSystemMsg(p: JSONObject, epoch: Long): JSONObject {
+        val label = "get_group_system_msg"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val count = JsonParamRules.long(p, "count", 50L)?.toInt()?.takeIf { it in 1..100 }
+            ?: return bad("count 必须是 1..100 的整数")
+        val result = awaitKernel<ArrayList<GroupNotifyMsg>>(epoch) { promise ->
+            svc.getSingleScreenNotifiesV2(
+                false,
+                0L,
+                count,
+                0,
+                IGetGroupSingleScreenNotifiesCallback { _, _, _, messages, _ ->
+                    promise.resolve(KernelResult(0, "", messages))
+                }
+            )
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        val messages = result?.value ?: ArrayList()
+        val invited = JSONArray()
+        val joins = JSONArray()
+        for (m in messages) {
+            val common = JSONObject()
+                .put("request_id", m.seq)
+                .put("invitor_uin", UinUidStore.uin(m.user1?.uid ?: "", epoch))
+                .put("invitor_nick", m.user1?.nickName ?: "")
+                .put("group_id", m.group?.groupCode ?: 0L)
+                .put("message", m.postscript ?: "")
+                .put("group_name", m.group?.groupName ?: "")
+                .put("checked", m.status != GroupNotifyMsgStatus.KUNHANDLE)
+                .put("actor", UinUidStore.uin(m.user2?.uid ?: "", epoch))
+                .put("requester_nick", m.user1?.nickName ?: "")
+            when (m.type) {
+                GroupNotifyMsgType.INVITEDBYMEMBER -> invited.put(common)
+                GroupNotifyMsgType.REQUESTJOINNEEDADMINISTRATORPASS -> joins.put(common)
+                else -> {}
+            }
+        }
+        return Ob.ok(
+            JSONObject()
+                .put("invited_requests", invited)
+                .put("InvitedRequest", invited)
+                .put("join_requests", joins)
+        )
     }
 
     // ---------------- whole group ban ----------------
