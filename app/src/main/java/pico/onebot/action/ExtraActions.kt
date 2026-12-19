@@ -53,6 +53,8 @@ object ExtraActions {
         ActionRouter.registerSession("get_group_files_by_folder", ::groupFolderFiles)
         ActionRouter.registerSession("get_essence_msg_list", ::groupEssence)
         ActionRouter.registerSession("set_group_whole_ban", ::groupWholeBan)
+        ActionRouter.registerSession("_send_group_notice", ::sendGroupNotice)
+        ActionRouter.registerSession("_del_group_notice", ::deleteGroupNotice)
     }
 
     // ---------------- helpers ----------------
@@ -259,6 +261,75 @@ object ExtraActions {
             )
         }
         return Ob.ok(feeds)
+    }
+
+    // ---------------- group bulletin write ----------------
+
+    private fun groupPskey(label: String): String {
+        return try {
+            QunWeb.credentials("qun.qq.com").pskey
+        } catch (t: Throwable) {
+            throw IllegalStateException("$label: " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /** gocq 扩展 `_send_group_notice`；当前只支持文本 + pinned，图片公告尚未接入。 */
+    private fun sendGroupNotice(p: JSONObject, epoch: Long): JSONObject {
+        val label = "_send_group_notice"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val content = str(p, "content").trim()
+        if (content.isEmpty()) return bad("content 缺失或非法")
+        if (str(p, "image").isNotBlank()) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 图片公告当前未接入（uploadGroupBulletinPic 未验证）")
+        }
+        val pinned = when (val raw = p.opt("pinned")) {
+            null -> 0
+            is Boolean -> if (raw) 1 else 0
+            else -> JsonParamRules.strictLong(raw)?.toInt()?.takeIf { it in 0..1 }
+                ?: return bad("pinned 必须是 0/1 或布尔值")
+        }
+        val pskey = try { groupPskey(label) } catch (t: Throwable) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, t.message ?: "$label: 拿不到 pskey")
+        }
+        if (pskey.isBlank()) return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 拿不到 qun.qq.com pskey")
+        val req = GroupBulletinPublishReq().apply {
+            text = content
+            this.pinned = pinned
+        }
+        val result = awaitKernel<Unit>(epoch) { promise ->
+            svc.publishGroupBulletin(groupId, pskey, req, IOperateCallback { code, msg ->
+                promise.resolve(KernelResult(code, msg ?: "", null))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        return Ob.ok()
+    }
+
+    /** gocq 扩展 `_del_group_notice`：按 feedId 删除群公告。 */
+    private fun deleteGroupNotice(p: JSONObject, epoch: Long): JSONObject {
+        val label = "_del_group_notice"
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val svc = KernelGate.groupService() ?: return Ob.notReady("$label(groupService)")
+        val groupId = id(p, "group_id")
+        if (groupId <= 0L) return bad("group_id 缺失或非法")
+        val noticeId = str(p, "notice_id").trim()
+        if (noticeId.isEmpty()) return bad("notice_id 缺失或非法")
+        val pskey = try { groupPskey(label) } catch (t: Throwable) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, t.message ?: "$label: 拿不到 pskey")
+        }
+        if (pskey.isBlank()) return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: 拿不到 qun.qq.com pskey")
+        val result = awaitKernel<Unit>(epoch) { promise ->
+            svc.deleteGroupBulletin(groupId, pskey, noticeId, IOperateCallback { code, msg ->
+                promise.resolve(KernelResult(code, msg ?: "", null))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        return Ob.ok()
     }
 
     private fun favEmoji(p: JSONObject, epoch: Long): JSONObject {
