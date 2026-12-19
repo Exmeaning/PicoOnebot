@@ -33,6 +33,10 @@ object ExtraActions {
 
         ActionRouter.registerSession("_get_group_notice", ::groupNotices)
         ActionRouter.registerSession("fetch_custom_face", ::favEmoji)
+        ActionRouter.registerSession("fetch_custom_face_detail", ::favEmojiDetail)
+        ActionRouter.registerSession("add_custom_face", ::addFavEmoji)
+        ActionRouter.registerSession("delete_custom_face", ::deleteFavEmoji)
+        ActionRouter.registerSession("set_custom_face_desc", ::setFavEmojiDesc)
 
         ActionRouter.registerSession("set_group_ban", ::groupBan)
         ActionRouter.registerSession("set_group_card", ::groupCard)
@@ -399,6 +403,135 @@ object ExtraActions {
             if (!url.isNullOrEmpty()) urls.put(url)
         }
         return Ob.ok(urls)
+    }
+
+    /** NapCat 扩展：返回收藏表情的 resId/md5/emojiId 等可操作 ID。 */
+    private fun favEmojiDetail(p: JSONObject, epoch: Long): JSONObject {
+        val label = "fetch_custom_face_detail"
+        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val count = JsonParamRules.long(p, "count", 500L)?.toInt()?.takeIf { it in 1..1000 }
+            ?: return bad("count 必须是 1..1000 的整数")
+        val result = awaitKernel<ArrayList<CustomEmotionData>>(epoch) { promise ->
+            svc.fetchFavEmojiList("", count, true, true, IFetchFavEmojiListCallback { code, msg, list ->
+                promise.resolve(KernelResult(code, msg ?: "", list))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        val out = JSONArray()
+        for (emoji in result?.value ?: ArrayList()) {
+            out.put(
+                JSONObject()
+                    .put("emoji_id", emoji.emoId)
+                    .put("res_id", emoji.resId ?: "")
+                    .put("md5", emoji.md5 ?: "")
+                    .put("desc", emoji.desc ?: "")
+                    .put("url", emoji.url ?: "")
+                    .put("path", emoji.emoPath ?: "")
+                    .put("e_id", emoji.eId ?: "")
+                    .put("ep_id", emoji.epId ?: "")
+                    .put("mark_face", emoji.isMarkFace)
+            )
+        }
+        return Ob.ok(out)
+    }
+
+    /** NapCat 扩展：file 可为 HTTP(S) URL 或本机文件路径；返回 emoji_id。 */
+    private fun addFavEmoji(p: JSONObject, epoch: Long): JSONObject {
+        val label = "add_custom_face"
+        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val spec = str(p, "file").trim()
+        if (spec.isEmpty()) return bad("file 缺失或非法")
+        var tempFile: java.io.File? = null
+        try {
+            val file = if (spec.startsWith("http://") || spec.startsWith("https://")) {
+                downloadNoticeImage(spec).also { tempFile = it }
+            } else {
+                java.io.File(spec).takeIf { it.isFile } ?: return bad("file 文件不存在: $spec")
+            }
+            val md5 = p.optString("md5", "").trim().ifEmpty {
+                java.security.MessageDigest.getInstance("MD5")
+                    .digest(file.readBytes())
+                    .joinToString("") { "%02x".format(it) }
+            }
+            val req = AddFavEmojiReq().apply {
+                emojiId = p.optString("emoji_id", "")
+                packageId = JsonParamRules.long(p, "package_id", 0L)?.toInt() ?: 0
+                emojiPath = file.absolutePath
+                fileName = p.optString("file_name", "").ifEmpty { file.name }
+                fileSize = JsonParamRules.long(p, "file_size", file.length()) ?: file.length()
+                this.md5 = md5
+                isMarkFace = JsonParamRules.bool(p, "is_mark_face", false) ?: false
+                isOrigin = JsonParamRules.bool(p, "is_origin", true) ?: true
+            }
+            val result = awaitKernel<Int>(epoch) { promise ->
+                svc.addFavEmoji(req, IAddFavEmojiCallback { code, msg, emojiId ->
+                    promise.resolve(KernelResult(code, msg ?: "", emojiId))
+                })
+            }
+            if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+            kernelError(label, result)?.let { return it }
+            return Ob.ok(JSONObject().put("emoji_id", result?.value ?: 0))
+        } catch (t: Throwable) {
+            return Ob.failed(Ob.RC_KERNEL_ERROR, "$label: " + (t.message ?: t.javaClass.simpleName))
+        } finally {
+            runCatching { tempFile?.delete() }
+        }
+    }
+
+    /** NapCat 扩展：按 res_id/id/ids 删除收藏表情；不传 md5（md5 不能直接删除）。 */
+    private fun deleteFavEmoji(p: JSONObject, epoch: Long): JSONObject {
+        val label = "delete_custom_face"
+        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val ids = LinkedHashSet<String>()
+        fun addId(raw: Any?) {
+            when (raw) {
+                is String -> if (raw.isNotBlank()) ids.add(raw.trim())
+                is JSONArray -> for (i in 0 until raw.length()) {
+                    val v = raw.opt(i); if (v is String && v.isNotBlank()) ids.add(v.trim())
+                }
+                is Number -> ids.add(raw.toString())
+            }
+        }
+        addId(p.opt("ids")); addId(p.opt("res_id")); addId(p.opt("id"))
+        if (ids.isEmpty()) return bad("res_id 或 ids 必填")
+        val result = awaitKernel<Unit>(epoch) { promise ->
+            svc.deleteFavEmoji(ArrayList(ids), IOperateCallback { code, msg ->
+                promise.resolve(KernelResult(code, msg ?: "", null))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        return Ob.ok()
+    }
+
+    private fun setFavEmojiDesc(p: JSONObject, epoch: Long): JSONObject {
+        val label = "set_custom_face_desc"
+        val svc = KernelGate.msgService() ?: return Ob.notReady("$label(msgService)")
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady(label)
+        val emojiId = JsonParamRules.strictLong(p.opt("emoji_id"))?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }
+            ?: return bad("emoji_id 非法")
+        val resId = str(p, "res_id").trim()
+        val md5 = str(p, "md5").trim()
+        val desc = str(p, "desc")
+        if (resId.isEmpty() || md5.isEmpty()) return bad("res_id/md5 缺失或非法")
+        val info = EmojiDescInfo().apply {
+            this.emojiId = emojiId.toInt()
+            this.resId = resId
+            this.md5 = md5
+            this.desc = desc
+        }
+        val result = awaitKernel<ArrayList<EmojiDescInfo>>(epoch) { promise ->
+            svc.modifyFavEmojiDesc(arrayListOf(info), IModifyFavEmojiDescCallback { code, msg, list ->
+                promise.resolve(KernelResult(code, msg ?: "", list))
+            })
+        }
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged(label)
+        kernelError(label, result)?.let { return it }
+        return Ob.ok(JSONObject().put("updated", result?.value?.size ?: 0))
     }
 
     // ---------------- account / friends / recent ----------------
