@@ -257,6 +257,7 @@ object ExtraActions {
                     .put("publish_time", feed.createTime)
                     .put("time", feed.createTime)
                     .put("feed_id", feed.feedsId ?: "")
+                    .put("notice_id", feed.feedsId ?: "")
                     .put("message", message)
             )
         }
