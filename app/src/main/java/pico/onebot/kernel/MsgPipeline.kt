@@ -4,6 +4,7 @@ import com.tencent.qqnt.kernel.nativeinterface.MsgRecord
 import org.json.JSONObject
 import pico.onebot.action.MediaUrlResolver
 import pico.onebot.core.Config
+import pico.onebot.core.Performance
 import pico.onebot.core.PicoLog
 import pico.onebot.event.EventBus
 import pico.onebot.msg.MsgCodec
@@ -44,6 +45,7 @@ object MsgPipeline {
     private lateinit var queue: ArrayBlockingQueue<Job>
 
     private val enqueued = AtomicLong()
+    private val duplicates = AtomicLong()
     private val droppedIn = AtomicLong()
     private val droppedJunk = AtomicLong()
     private val droppedStaleUpdate = AtomicLong()
@@ -73,7 +75,8 @@ object MsgPipeline {
         val kind: Int,
         val epoch: Long,
         val records: List<MsgRecord> = emptyList(),
-        val sendError: SendErrorPayload? = null
+        val sendError: SendErrorPayload? = null,
+        val queuedAt: Long = System.nanoTime()
     )
 
     private const val KIND_INCOMING = 0
@@ -108,13 +111,13 @@ object MsgPipeline {
     fun onIncoming(source: String, records: ArrayList<MsgRecord>, epoch: Long) {
         if (records.isEmpty() || !KernelGate.isEpochCurrent(epoch)) return
         for (r in records) SendTracker.onRecordSeen(r, epoch)
-        offer(Job(KIND_INCOMING, epoch, ArrayList(records)))
+        offer(Job(KIND_INCOMING, epoch, if (records.size == 1) listOf(records[0]) else ArrayList(records)))
     }
 
     fun onUpdate(records: ArrayList<MsgRecord>, epoch: Long) {
         if (records.isEmpty() || !KernelGate.isEpochCurrent(epoch)) return
         for (r in records) SendTracker.onRecordSeen(r, epoch)
-        offer(Job(KIND_UPDATE, epoch, ArrayList(records)))
+        offer(Job(KIND_UPDATE, epoch, if (records.size == 1) listOf(records[0]) else ArrayList(records)))
     }
 
     fun onSelfSent(record: MsgRecord, epoch: Long) {
@@ -174,6 +177,7 @@ object MsgPipeline {
                 PicoLog.w("msgpipe take failed", t)
                 continue
             }
+            Performance.recordQueue(job.queuedAt)
             if (!KernelGate.isEpochCurrent(job.epoch)) continue
             if (job.kind == KIND_SEND_ERROR) {
                 try {
@@ -187,7 +191,7 @@ object MsgPipeline {
                 if (!KernelGate.isEpochCurrent(job.epoch)) break
                 try {
                     when (job.kind) {
-                        KIND_INCOMING -> handleIncoming(r, job.epoch, forceSelf = false)
+                        KIND_INCOMING -> Performance.inbound.measure { handleIncoming(r, job.epoch, forceSelf = false) }
                         KIND_SELF_SENT -> handleIncoming(r, job.epoch, forceSelf = true)
                         else -> handleUpdate(r, job.epoch)
                     }
@@ -227,7 +231,10 @@ object MsgPipeline {
             return
         }
         if (rec.msgId == 0L) noMsgId.incrementAndGet()
-        if (seenContains(rec.msgId)) return
+        if (seenContains(rec.msgId)) {
+            duplicates.incrementAndGet()
+            return
+        }
 
         val isSelf = forceSelf || MsgCodec.isSelfSent(rec)
         if (isSelf && !Config.reportSelfMessage) {
@@ -244,12 +251,8 @@ object MsgPipeline {
             return
         }
         if (!KernelGate.isEpochCurrent(epoch)) return
-        val event = Ob.event(if (isSelf) "message_sent" else "message")
-        val keys = body.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            if (k != "post_type") event.put(k, body.get(k))
-        }
+        // toMessageBody 每次都创建独立对象，已有 time 和 post_type。
+        val event = body.put("self_id", KernelGate.selfUin())
         if (isSelf) {
             event.put("post_type", "message_sent")
             // 私聊自发消息里 user_id 是**自己**,不补 target_id 的话"发给了谁"就彻底丢了
@@ -271,15 +274,13 @@ object MsgPipeline {
         // 实时路径只发布已经落地的本地文件，绝不在这里等 downloadRichMedia / 直链下载。
         // 否则一个未回调的图片就会占住唯一的消费线程，把后续消息和撤回通知全部堵住。
         // 需要联网回填图片时由历史查询或 get_msg 在动作线程上做，并共用总时间预算。
-        val mediaBudget = MediaUrlResolver.Budget(9)
-        try {
-            val filled = MediaUrlResolver.fillMessage(
-                event,
-                mediaBudget,
-                onlyMissing = !isSelf,
-                allowNetwork = false,
-                expectedEpoch = epoch
-            )
+        if (event.optString("raw_message").contains("[CQ:image")) try {
+            val filled = Performance.media.measure {
+                MediaUrlResolver.fillMessage(
+                    event, MediaUrlResolver.Budget(9), onlyMissing = !isSelf,
+                    allowNetwork = false, expectedEpoch = epoch
+                )
+            }
             if (filled > 0) PicoLog.d("live image urls filled: $filled self=$isSelf")
         } catch (t: Throwable) {
             PicoLog.w("live image url fill failed: " + t.message)
@@ -433,6 +434,7 @@ object MsgPipeline {
 
     fun stats(): JSONObject = JSONObject()
         .put("enqueued", enqueued.get())
+        .put("duplicates", duplicates.get())
         .put("converted", converted.get())
         .put("dropped", droppedIn.get())
         .put("dropped_junk", droppedJunk.get())

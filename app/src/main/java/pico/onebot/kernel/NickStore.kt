@@ -1,6 +1,8 @@
 package pico.onebot.kernel
 
 import org.json.JSONObject
+import pico.onebot.core.CacheBudget
+import pico.onebot.core.TextCache
 import pico.onebot.core.PicoLog
 import java.util.concurrent.atomic.AtomicLong
 
@@ -20,9 +22,16 @@ object NickStore {
     private const val NEGATIVE_TTL_NS = 30_000_000_000L
     private const val NEGATIVE_CAP = 2000
 
-    private val cache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > CAP
+    private val cache = TextCache(CAP, CacheBudget.NICKS)
+
+    internal fun cacheBytes() = synchronized(cache) { cache.bytes }
+    internal fun trimMemory() {
+        synchronized(cache) {
+            cache.trim(cache.bytes / 2)
+            negCache.clear()
+        }
     }
+
     private val negCache = object : LinkedHashMap<String, Long>(128, 0.75f, false) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > NEGATIVE_CAP
     }

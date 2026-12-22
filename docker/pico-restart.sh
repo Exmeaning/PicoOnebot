@@ -7,6 +7,7 @@ restart_dir=/data/local/tmp
 restart_ready=/data/local/tmp/pico-qq-restart.ready
 restart_request=/data/user/0/com.tencent.qqlite/files/pico-onebot/restart-qq.request
 restart_last=0
+restart_ready_at=0
 restart_mv="mv"
 restart_mv_has_T=0
 restart_mv_probed=0
@@ -127,7 +128,18 @@ restart_tick() {
         fi
         return 0
     fi
-    restart_write_ready || return 0
+    # 3 秒检查一次请求。标记最长有效 20 秒，通常每 9 秒原子刷新一次。
+    # 冷却期、时钟回拨、删除、异常路径或已有请求时都重新走完整检查。
+    if [ "$restart_ready_at" -eq 0 ] || [ "$restart_now" -lt "$restart_ready_at" ] ||
+        [ $((restart_now - restart_ready_at)) -ge 9 ] ||
+        [ -L "$restart_dir" ] || [ -L "$restart_ready" ] || [ ! -f "$restart_ready" ] ||
+        [ -L "$restart_request" ] || [ -f "$restart_request" ]; then
+        restart_ready_at=0
+        restart_write_ready || return 0
+        restart_ready_at="$restart_now"
+    else
+        return 0
+    fi
     if [ -L "$restart_request" ]; then
         log "WARN: 忽略符号链接重启请求 $restart_request"
         rm -f "$restart_request" 2>/dev/null || true
@@ -149,6 +161,7 @@ restart_tick() {
         return 0
     fi
     restart_last="$restart_now"
+    restart_ready_at=0
     # 重启期间移除 ready 标记，防止新进程启动瞬间在冷却期内接收重复请求
     if [ -L "$restart_ready" ] || [ -f "$restart_ready" ]; then
         rm -f "$restart_ready" 2>/dev/null || true

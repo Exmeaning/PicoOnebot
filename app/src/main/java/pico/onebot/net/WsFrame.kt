@@ -113,6 +113,7 @@ object WsFrame {
      * 更大的负载不值得为了省一次写而整块再拷一份(`get_image` 的 base64 响应能到十几 MB)。
      */
     private const val COALESCE_MAX = 16 * 1024
+    private const val MASK_CHUNK = 64 * 1024
 
     /**
      * 服务端发帧不加掩码;客户端(反向 WS)必须加掩码。
@@ -130,9 +131,9 @@ object WsFrame {
             else -> 8
         }
         val headLen = 2 + extLen + (if (mask) 4 else 0)
-        // 加掩码本来就要拷一份负载,直接拷进同一个数组;不加掩码的小帧也合并,大帧分两次写。
+        // 反向 WS 的大媒体帧只保留一块掩码缓冲，仍按单帧发送。
         val coalesce = mask || len <= COALESCE_MAX
-        val buf = ByteArray(if (coalesce) headLen + len else headLen)
+        val buf = ByteArray(if (coalesce) headLen + minOf(len, MASK_CHUNK) else headLen)
         buf[0] = (0x80 or opcode).toByte()
         val maskBit = if (mask) 0x80 else 0x00
         when (extLen) {
@@ -157,8 +158,17 @@ object WsFrame {
             rng.nextBytes(key)
             System.arraycopy(key, 0, buf, pos, 4)
             pos += 4
-            for (i in payload.indices) buf[pos + i] = (payload[i].toInt() xor key[i and 3].toInt()).toByte()
-            out.write(buf)
+            var offset = 0
+            do {
+                val count = minOf(MASK_CHUNK, len - offset)
+                // 块大小是 4 的倍数，同一帧内掩码连续。
+                for (i in 0 until count) {
+                    buf[pos + i] = (payload[offset + i].toInt() xor key[i and 3].toInt()).toByte()
+                }
+                out.write(buf, 0, pos + count)
+                offset += count
+                pos = 0
+            } while (offset < len)
         } else if (coalesce) {
             System.arraycopy(payload, 0, buf, pos, len)
             out.write(buf)

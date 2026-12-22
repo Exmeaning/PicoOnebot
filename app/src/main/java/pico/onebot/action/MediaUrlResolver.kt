@@ -53,8 +53,9 @@ object MediaUrlResolver {
         stillValid: () -> Boolean = { KernelGate.isEpochCurrent(expectedEpoch) },
         resolve: (JSONObject) -> JSONObject = { MediaActions.fetch(it, "image", expectedEpoch) }
     ): Int {
-        if (!urlAvailable() || !stillValid()) return 0
         val raw = body.opt("message")
+        if (raw is String && !raw.contains("[CQ:image")) return 0
+        if (!urlAvailable() || !stillValid()) return 0
         val stringMode = raw is String
         val segments = when (raw) {
             is JSONArray -> raw

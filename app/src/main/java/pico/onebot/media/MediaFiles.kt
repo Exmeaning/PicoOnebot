@@ -2,6 +2,7 @@ package pico.onebot.media
 
 import android.os.Build
 import android.util.Base64
+import android.util.Base64InputStream
 import androidx.annotation.RequiresApi
 import org.json.JSONObject
 import pico.onebot.core.Config
@@ -172,7 +173,7 @@ object MediaFiles {
         if (s.isEmpty()) throw ResolveError("file 参数为空")
         resolved.incrementAndGet()
         return when {
-            s.startsWith("base64://", ignoreCase = true) -> fromBase64(s.substring(9), hintName)
+            s.startsWith("base64://", ignoreCase = true) -> fromBase64(s, hintName)
             s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true) ->
                 fromUrl(s, hintName, trustedMediaOnly, timeoutMs)
             s.startsWith("file://", ignoreCase = true) -> localOrDie(parseFileUri(s))
@@ -363,52 +364,46 @@ object MediaFiles {
     }
 
     private fun fromBase64(data: String, hintName: String): File {
-        val payload = data.substringAfter("base64,", data)
+        val marker = data.indexOf("base64,", 9)
+        val start = if (marker < 0) 9 else marker + 7
         val maxEncoded = ((MAX_BASE64_DECODED + 2L) / 3L) * 4L
-        if (payload.length.toLong() > maxEncoded) {
-            var nonWs = 0L
-            for (i in 0 until payload.length) {
-                if (!payload[i].isWhitespace()) {
-                    nonWs++
-                    if (nonWs > maxEncoded) {
-                        throw ResolveError("base64 数据超过 " + (MAX_BASE64_DECODED / 1048576) + "MB 上限")
-                    }
-                }
+        if (data.length - start > maxEncoded) {
+            var count = 0L
+            for (i in start until data.length) {
+                if (!data[i].isWhitespace() && ++count > maxEncoded) throw ResolveError("base64 数据超过上限")
             }
-        }
-        val bytes = try {
-            Base64.decode(payload, Base64.DEFAULT)
-        } catch (t: Throwable) {
-            throw ResolveError("base64 解码失败: " + t.message)
-        }
-        if (bytes.isEmpty()) throw ResolveError("base64 解出来是空的")
-        if (bytes.size.toLong() > MAX_BASE64_DECODED) {
-            throw ResolveError("base64 解码后超过 " + (MAX_BASE64_DECODED / 1048576) + "MB 上限")
         }
         val dir = outboxDir
-        val dst = File(dir, "b64-" + md5Bytes(bytes) + extOf(hintName, sniffExt(bytes)))
-        pinOutboxFile(dst)
+        val tmp = File.createTempFile("b64-", ".part", dir)
+        pinOutboxFile(tmp)
         try {
-            if (!dst.isFile || dst.length() != bytes.size.toLong()) {
-                val tmp = File.createTempFile("b64-", ".part", dir)
-                pinOutboxFile(tmp)
-                try {
-                    FileOutputStream(tmp).use { it.write(bytes) }
-                    if (!tmp.renameTo(dst) && (!dst.isFile || dst.length() != bytes.size.toLong())) {
-                        throw ResolveError("写入 base64 缓存文件失败: " + dst.name)
-                    }
-                    outboxWrittenBytes.addAndGet(bytes.size.toLong())
-                } finally {
-                    unpinOutboxFile(tmp)
-                    tmp.delete()
+            val digest = MessageDigest.getInstance("MD5")
+            val size = try {
+                Base64InputStream(EncodedInput(data, start), Base64.DEFAULT).use { input ->
+                    FileOutputStream(tmp).use { copyLimited(input, it, null, digest, MAX_BASE64_DECODED) }
                 }
-            } else {
-                dst.setLastModified(System.currentTimeMillis())
+            } catch (e: IOException) {
+                throw ResolveError("base64 解码或写入失败: " + e.message)
             }
-            maybePruneOutbox(dst)
-            return dst
+            if (size == 0L) throw ResolveError("base64 解出来是空的")
+            val dst = File(dir, "b64-" + hex(digest.digest()) + extOf(hintName, sniffExt(head(tmp))))
+            pinOutboxFile(dst)
+            try {
+                if (dst.isFile && dst.length() == size) {
+                    dst.setLastModified(System.currentTimeMillis())
+                } else if (!tmp.renameTo(dst) && (!dst.isFile || dst.length() != size)) {
+                    throw ResolveError("写入 base64 缓存文件失败: " + dst.name)
+                } else {
+                    outboxWrittenBytes.addAndGet(size)
+                }
+                maybePruneOutbox(dst)
+                return dst
+            } finally {
+                unpinOutboxFile(dst)
+            }
         } finally {
-            unpinOutboxFile(dst)
+            unpinOutboxFile(tmp)
+            tmp.delete()
         }
     }
 
@@ -499,8 +494,9 @@ object MediaFiles {
                 val tmp = File.createTempFile("dl-", ".part", dir)
                 pinOutboxFile(tmp)
                 try {
+                    val digest = MessageDigest.getInstance("MD5")
                     val n = try {
-                        conn.inputStream.use { ins -> FileOutputStream(tmp).use { copyLimited(ins, it, deadline) } }
+                        conn.inputStream.use { ins -> FileOutputStream(tmp).use { copyLimited(ins, it, deadline, digest, MAX_DOWNLOAD) } }
                     } catch (e: Throwable) {
                         // 看门狗 disconnect 打断阻塞读时这里拿到的通常是 SocketException 之类,Android 的
                         // OkHttp 实现偶尔也会抛非 IOException;已超时就换成可识别的超时错误。
@@ -511,7 +507,7 @@ object MediaFiles {
                     if (n <= 0L) {
                         throw ResolveError("下载到 0 字节: " + currentUrl)
                     }
-                    val md5 = md5File(tmp)
+                    val md5 = hex(digest.digest())
                     val sniffed = sniffExt(head(tmp))
                     val urlExt = extFromUrl(currentUrl)
                     val fallbackExt = if (urlExt.isNotEmpty() && urlExt !in GENERIC_EXTS) urlExt else sniffed.ifEmpty { urlExt }
@@ -931,16 +927,19 @@ object MediaFiles {
         return false
     }
 
-    private fun copyLimited(ins: InputStream, out: FileOutputStream, deadline: DownloadDeadline): Long {
+    internal fun copyLimited(
+        ins: InputStream, out: OutputStream, deadline: DownloadDeadline?, digest: MessageDigest, limit: Long
+    ): Long {
         val buf = ByteArray(64 * 1024)
         var total = 0L
         while (true) {
             // 单次 read 有 readTimeout 兜底,但慢速源可以每次都在超时前吐一点;按总截止时间封顶
-            deadline.check()
+            deadline?.check()
             val n = ins.read(buf)
             if (n < 0) break
             total += n
-            if (total > MAX_DOWNLOAD) throw ResolveError("文件超过 " + (MAX_DOWNLOAD / 1048576) + "MB 上限")
+            if (total > limit) throw ResolveError("文件超过 " + (limit / 1048576) + "MB 上限")
+            digest.update(buf, 0, n)
             out.write(buf, 0, n)
         }
         return total

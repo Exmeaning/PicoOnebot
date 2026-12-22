@@ -85,8 +85,9 @@ object ReadReporter {
             if (!st.hasFirstPending) {
                 st.hasFirstPending = true
                 st.firstPendingAtNs = nowNs
+                shouldWake = true
             }
-            if (st.pending >= Config.readReportBatch) shouldWake = true
+            if (st.pending == Config.readReportBatch) shouldWake = true
             trimConversationsLocked()
         }
         if (shouldWake && wakeup.availablePermits() == 0) {
@@ -222,6 +223,8 @@ object ReadReporter {
      * @return 下一次检查前建议等待的毫秒数。
      */
     private fun tick(): Long {
+        // 首条待上报消息会唤醒线程；完全空闲时避免轮询内核服务。
+        if (synchronized(lock) { conversations.values.none { it.pending > 0 } }) return 5000L
         if (!Config.autoMarkRead || KernelGate.state != KernelGate.State.ONLINE) return 2000L
         val msgService = KernelGate.msgService() ?: return 2000L
 
@@ -242,11 +245,15 @@ object ReadReporter {
             pruneWindowLocked(autoSendTimestamps, nowNs)
 
             // 优先选 pending 最多且达到批次或超时阈值的非在途会话(避免热点群逼近 30 未读)
+            var nextCheck = 5000L
             var bestPending = 0
             var bestFirstElapsedNs = -1L
             for ((k, st) in conversations) {
                 if (st.pending <= 0 || st.inFlightCount > 0) continue
-                if (st.hasBackoff && (st.backoffUntilNs - nowNs) > 0L) continue
+                if (st.hasBackoff && (st.backoffUntilNs - nowNs) > 0L) {
+                    nextCheck = minOf(nextCheck, (st.backoffUntilNs - nowNs) / 1_000_000L)
+                    continue
+                }
                 val baseAtNs = when {
                     st.hasLastReport && st.hasFirstPending ->
                         if (st.lastReportAtNs - st.firstPendingAtNs >= 0L) st.lastReportAtNs else st.firstPendingAtNs
@@ -256,7 +263,10 @@ object ReadReporter {
                 }
                 val elapsedMs = (nowNs - baseAtNs).coerceAtLeast(0L) / 1_000_000L
                 val due = st.pending >= batch || (st.hasFirstPending && elapsedMs >= intervalMs)
-                if (!due) continue
+                if (!due) {
+                    nextCheck = minOf(nextCheck, intervalMs - elapsedMs)
+                    continue
+                }
                 val firstElapsedNs = if (st.hasFirstPending) (nowNs - st.firstPendingAtNs).coerceAtLeast(0L) else 0L
                 if (st.pending > bestPending || (st.pending == bestPending && firstElapsedNs > bestFirstElapsedNs)) {
                     targetKey = k
@@ -264,7 +274,7 @@ object ReadReporter {
                     bestFirstElapsedNs = firstElapsedNs
                 }
             }
-            val chosenKey = targetKey ?: return 1000L
+            val chosenKey = targetKey ?: return nextCheck
 
             // 全局最小间隔 + 每分钟滑窗上限(仅统计自动上报)
             val gapElapsedMs = if (hasAutoSend) (nowNs - lastAutoSendAtNs).coerceAtLeast(0L) / 1_000_000L else minGapMs

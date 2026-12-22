@@ -223,4 +223,71 @@ class SessionActionsTest {
         switchAccount()
         assertNull(MediaFiles.publish(java.io.File("old.jpg"), epoch))
     }
+
+    @Test fun asyncGetMsgDoesNotPublishAcrossSessions() {
+        val callback = java.util.concurrent.atomic.AtomicReference<com.tencent.qqnt.kernel.nativeinterface.IMsgOperateCallback>()
+        val svc = mock<IKernelMsgService> { name, args ->
+            if (name == "getMsgsByMsgId") callback.set(args.last() as com.tencent.qqnt.kernel.nativeinterface.IMsgOperateCallback)
+            null
+        }
+        session { if (it == "getMsgService") svc else null }
+        val entry = MsgIdStore.assign(112L, 12, 2, "333", 456, 10)
+        val reply = java.util.concurrent.LinkedBlockingQueue<JSONObject>()
+        pico.onebot.core.ActionSuspension.start({
+            ActionRouter.callWs("get_msg", JSONObject().put("message_id", entry.messageId))
+        }) { reply.add(it.getOrThrow()) }
+        assertTrue(reply.isEmpty())
+        switchAccount()
+        val cb = callback.get()
+        val method = com.tencent.qqnt.kernel.nativeinterface.IMsgOperateCallback::class.java.declaredMethods.single()
+        method.invoke(cb, 0, "", arrayListOf<MsgRecord>())
+        assertSwitched(checkNotNull(reply.poll(2, java.util.concurrent.TimeUnit.SECONDS)))
+        assertTrue(reply.isEmpty())
+    }
+
+    @Test fun asyncSendTracksServerConfirmationAndFailure() {
+        val callback = java.util.concurrent.atomic.AtomicReference<IOperateCallback>()
+        var id = 800L
+        val svc = mock<IKernelMsgService> { name, args ->
+            when (name) {
+                "generateMsgUniqueId" -> ++id
+                "sendMsg" -> callback.set(args.last() as IOperateCallback)
+                else -> error(name)
+            }
+        }
+        session { if (it == "getMsgService") svc else null }
+        val replies = java.util.concurrent.LinkedBlockingQueue<JSONObject>()
+        val epoch = KernelGate.currentEpoch()
+        try {
+            for (failed in listOf(false, true)) {
+                val params = JSONObject().put("group_id", 333).put("message", "test")
+                pico.onebot.core.ActionSuspension.start({
+                    ActionRouter.callWs("send_group_msg", params)
+                }) { replies.add(it.getOrThrow()) }
+                assertTrue(replies.toString(), replies.isEmpty())
+                assertEquals(1, SendTracker.pending())
+                val cb = callback.getAndSet(null)
+                cb.onResult(0, "")
+                cb.onResult(42, "duplicate")
+                SendTracker.onRecordSeen(MsgRecord().apply { msgId = id; sendStatus = 1 }, epoch)
+                if (failed) {
+                    SendTracker.onSendError(id, 2, "333", 10, "rejected", epoch)
+                } else {
+                    SendTracker.onRecordSeen(MsgRecord().apply { msgId = id; sendStatus = 2; msgSeq = 77 }, epoch)
+                }
+                val reply = checkNotNull(replies.poll(2, java.util.concurrent.TimeUnit.SECONDS))
+                if (failed) {
+                    assertEquals(reply.toString(), Ob.RC_KERNEL_ERROR, reply.getInt("retcode"))
+                    assertTrue(reply.getString("message").contains("rejected"))
+                    assertNull(MsgIdStore.byMsgId(id))
+                } else {
+                    assertEquals(reply.toString(), 0, reply.getInt("retcode"))
+                    assertEquals(77L, MsgIdStore.byMsgId(id)!!.msgSeq)
+                }
+                assertEquals(0, SendTracker.pending())
+                assertNull(SendTracker.confirmation(SendTracker.Key(epoch, id)))
+                assertTrue(replies.isEmpty())
+            }
+        } finally { SendTracker.reset() }
+    }
 }

@@ -77,6 +77,7 @@ object UinUidStore {
             negUidMiss.remove(uid)
             negUinMiss.remove(uin)
             val oldUin = uidToUin[uid]
+            if (oldUin == uin && uinToUid[uin] == uid) return
             if (oldUin != null && oldUin != uin && uinToUid[oldUin] == uid) {
                 uinToUid.remove(oldUin)
             }
@@ -220,7 +221,9 @@ object UinUidStore {
         .put("hits", hits.get())
         .put("misses", misses.get())
 
-    fun save() {
+    fun save() = pico.onebot.core.Performance.uidSave.measure { saveMappings() }
+
+    private fun saveMappings() {
         val f = file ?: return
         dirty.set(0)
         synchronized(saveLock) {

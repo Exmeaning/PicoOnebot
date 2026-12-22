@@ -6,6 +6,7 @@ import pico.onebot.PicoBoot
 import pico.onebot.core.Config
 import pico.onebot.core.ContainerRestart
 import pico.onebot.core.Counters
+import pico.onebot.core.Performance
 import pico.onebot.core.PicoLog
 import pico.onebot.event.EventBus
 import pico.onebot.kernel.KernelGate
@@ -302,6 +303,11 @@ object SystemActions {
             .put("state", KernelGate.state.name)
             .put("uptime_ms", System.currentTimeMillis() - PicoBoot.startedAt)
             .put("kernel", kernel)
+            .put("performance", Performance.stats())
+            .put("broadcast_peers", Transport.enqueueStats())
+            .put("heap_history", pico.onebot.core.HeapHistory.stats())
+            .put("cache_budget", pico.onebot.core.CacheBudget.stats())
+            .put("listener_timing", MsgListenerProxy.callbackStats())
             .put("listener_calls", listener)
             .put("contact_listener_calls", contactListener)
             .put("dropped_elements", pico.onebot.msg.MsgCodec.droppedElementStats())
@@ -311,7 +317,7 @@ object SystemActions {
             .put("msg_watchdog", MsgWatchdog.stats())
             .put("recent_contacts", MsgWatchdog.recentContactSummary())
             .put("uid_cache", UinUidStore.stats())
-            .put("msgid_store", JSONObject().put("size", MsgIdStore.size()))
+            .put("msgid_store", MsgIdStore.stats())
             .put("send_pending", SendTracker.pending())
             .put("media_files", pico.onebot.media.MediaFiles.stats())
             // 媒体外链是否真的可用(配了 media_base_url,或有在听的 OneBot 端口)。

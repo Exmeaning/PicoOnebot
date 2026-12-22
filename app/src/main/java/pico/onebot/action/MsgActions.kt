@@ -9,7 +9,9 @@ import com.tencent.qqnt.kernel.nativeinterface.MsgElement
 import com.tencent.qqnt.kernel.nativeinterface.MsgRecord
 import org.json.JSONArray
 import org.json.JSONObject
+import pico.onebot.core.ActionSuspension
 import pico.onebot.core.Config
+import pico.onebot.core.Performance
 import pico.onebot.core.PicoLog
 import pico.onebot.core.Promise
 import pico.onebot.core.RateLimiter
@@ -42,7 +44,7 @@ object MsgActions {
     private val limiter by lazy { RateLimiter { Config.sendRatePerSec } }
 
     fun register() {
-        ActionRouter.registerSession("send_msg") { p, epoch ->
+        ActionRouter.registerSuspending("send_msg") { p, epoch ->
             val rawType = MsgCodec.optNonNullString(p, "message_type").trim()
             val type = if (rawType.isNotEmpty()) {
                 rawType
@@ -58,10 +60,10 @@ object MsgActions {
                 else -> Ob.failed(Ob.RC_BAD_PARAM, "非法 message_type: $type (仅支持 group / private)")
             }
         }
-        ActionRouter.registerSession("send_group_msg", ::sendGroup)
-        ActionRouter.registerSession("send_private_msg", ::sendPrivate)
+        ActionRouter.registerSuspending("send_group_msg", ::sendGroup)
+        ActionRouter.registerSuspending("send_private_msg", ::sendPrivate)
         ActionRouter.registerSession("delete_msg", ::deleteMsg)
-        ActionRouter.registerSession("get_msg", ::getMsg)
+        ActionRouter.registerSuspending("get_msg", ::getMsg)
         ActionRouter.registerSession("get_forward_msg", ::getForwardMsg)
         ActionRouter.registerSession("mark_msg_as_read") { p, epoch -> markMsgAsRead(p, epoch, null) }
         ActionRouter.registerSession("mark_group_msg_as_read") { p, epoch -> markMsgAsRead(p, epoch, CHAT_GROUP) }
@@ -82,13 +84,13 @@ object MsgActions {
 
     // ---------------- 发送 ----------------
 
-    private fun sendGroup(p: JSONObject, epoch: Long): JSONObject {
+    private suspend fun sendGroup(p: JSONObject, epoch: Long): JSONObject {
         val groupId = optLongParam(p, "group_id")
         if (groupId <= 0) return Ob.failed(Ob.RC_BAD_PARAM, "group_id 缺失或非法")
         return send(Contact(CHAT_GROUP, groupId.toString(), ""), CHAT_GROUP, p, epoch)
     }
 
-    private fun sendPrivate(p: JSONObject, epoch: Long): JSONObject {
+    private suspend fun sendPrivate(p: JSONObject, epoch: Long): JSONObject {
         val userId = optLongParam(p, "user_id")
         if (userId <= 0) return Ob.failed(Ob.RC_BAD_PARAM, "user_id 缺失或非法")
         // 私聊的 peerUid 要的是 uid 字符串,不是 QQ 号
@@ -99,7 +101,7 @@ object MsgActions {
         return send(Contact(CHAT_PRIVATE, uid, ""), CHAT_PRIVATE, p, epoch)
     }
 
-    private fun send(contact: Contact, chatType: Int, p: JSONObject, epoch: Long): JSONObject {
+    private suspend fun send(contact: Contact, chatType: Int, p: JSONObject, epoch: Long): JSONObject {
         if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_msg")
 
         val raw = if (p.isNull("message")) null else p.opt("message")
@@ -112,7 +114,7 @@ object MsgActions {
             } else {
                 MsgCodec.normalize(raw)
             }
-            MsgCodec.toElements(segments, epoch)
+            Performance.sendPrepare.measure { MsgCodec.toElements(segments, epoch) }
         } catch (t: MsgCodec.BadSegmentParam) {
             return Ob.failed(Ob.RC_BAD_PARAM, t.message ?: "消息段参数非法")
         } catch (t: MsgCodec.UnsupportedSegment) {
@@ -132,15 +134,18 @@ object MsgActions {
         if (elements.size > 1 && elements.any { it.elementType == MsgCodec.T_ARK }) {
             return Ob.failed(Ob.RC_BAD_PARAM, "forward 段只能单独发送,不能和其他消息段放在同一条里")
         }
-        return sendElements(contact, chatType, elements, epoch)
+        return sendAwaiting(contact, chatType, elements, epoch)
     }
 
     /** 发送主干:预生成 msgId → sendMsg → 等回执 + 等落库。合并转发的降级路径也走这里。 */
-    fun sendElements(contact: Contact, chatType: Int, elements: ArrayList<MsgElement>, epoch: Long): JSONObject {
+    fun sendElements(contact: Contact, chatType: Int, elements: ArrayList<MsgElement>, epoch: Long): JSONObject =
+        ActionSuspension.sync { sendAwaiting(contact, chatType, elements, epoch) }
+
+    private suspend fun sendAwaiting(contact: Contact, chatType: Int, elements: ArrayList<MsgElement>, epoch: Long): JSONObject {
         if (!KernelGate.ready) return Ob.notReady("send_msg")
         val msgService = KernelGate.msgService() ?: return Ob.notReady("send_msg(msgService)")
 
-        if (!limiter.acquire()) return Ob.failed(Ob.RC_TIMEOUT, "发送限速排队超时")
+        if (!Performance.rateLimit.measure { limiter.acquireSuspending() }) return Ob.failed(Ob.RC_TIMEOUT, "发送限速排队超时")
 
         if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_msg")
         val msgId = try {
@@ -157,6 +162,16 @@ object MsgActions {
         val entry: MsgIdStore.Entry
         try {
             if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_msg")
+            val kind = when (elements.singleOrNull()?.elementType) {
+                MsgCodec.T_TEXT -> "text"
+                MsgCodec.T_PIC -> "image"
+                MsgCodec.T_PTT -> "voice"
+                MsgCodec.T_VIDEO -> "video"
+                MsgCodec.T_FILE -> "file"
+                null -> "mixed"
+                else -> "other"
+            }
+            val kernelStart = System.nanoTime()
             try {
                 msgService.sendMsg(
                     msgId,
@@ -171,8 +186,12 @@ object MsgActions {
                 return Ob.failed(Ob.RC_KERNEL_ERROR, "sendMsg 抛出: " + t.javaClass.simpleName + " " + t.message)
             }
 
-            val op = result.await(Config.kernelTimeoutMs)
-                ?: return Ob.failed(Ob.RC_TIMEOUT, "sendMsg 回执超时(msgId=$msgId)")
+            Performance.sendInvoke.record(System.nanoTime() - kernelStart)
+            val op = Performance.sendCallbackWait.measure { ActionSuspension.waitFor(result, Config.kernelTimeoutMs) }.also {
+                val elapsed = System.nanoTime() - kernelStart
+                Performance.kernelSend.record(elapsed)
+                Performance.kernelByType[kind]?.record(elapsed)
+            } ?: return Ob.failed(Ob.RC_TIMEOUT, "sendMsg 回执超时(msgId=$msgId)")
             if (op.code != 0) {
                 // 刚登录/刚重启时 BDH(富媒体上传通道)的 host 列表还没下发,发图必然失败
                 // (内核日志:`Bdh host list is empty No IP use`)。这是**瞬态**的,但不能自动重试 ——
@@ -184,7 +203,7 @@ object MsgActions {
             }
 
             // 落库记录用来拿 msgSeq;拿不到也不算失败(消息已被内核接受)
-            record = recordPromise.await(5000)
+            record = Performance.recordWait.measure { ActionSuspension.waitFor(recordPromise, 5000) }
             if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("send_msg")
             // 但**异步投递失败**必须在这里结账:onSendMsgError 会把 recordPromise 用 null 完成,
             // 与"超时"不可区分。只看回调就回 ok,等于向上游谎报发送成功。
@@ -201,7 +220,7 @@ object MsgActions {
             val confirmedRec = if (record != null && record.sendStatus == SendTracker.SEND_STATUS_OK && record.msgSeq != 0L) {
                 record
             } else {
-                SendTracker.awaitConfirmed(key, CONFIRM_WAIT_MS)
+                Performance.confirmWait.measure { SendTracker.confirmation(key)?.let { ActionSuspension.waitFor(it, CONFIRM_WAIT_MS) } }
             }
             // 等确认期间服务端拒收的话,onSendError 会以 null 提前放行确认等待 —— 这里不再结一次账,
             // 就会对一条投递失败的消息回 ok(失败记录只能等 TTL 过期)。
@@ -369,7 +388,7 @@ object MsgActions {
             )
             messages.put(forwardMessageObject(rec, chatType, peerUid, uin, nick, segments, content))
         }
-        PicoLog.d(
+        if (PicoLog.debugEnabled) PicoLog.d(
             "get_forward_msg msgId=" + msgId + " parent=" + parentMsgId + " nodes=" + nodes.length() +
                 " inner=" + records.joinToString(",") { r ->
                     r.msgId.toString() + "/" + (r.elements?.size ?: 0) +
@@ -411,14 +430,14 @@ object MsgActions {
             .put("message_type", if (isGroup) "group" else "private")
             .put("sender", sender)
             .put("message", segments)
-            .put("raw_message", MsgCodec.toCq(segments))
+            .put("raw_message", content as? String ?: MsgCodec.toCq(segments))
             .put("content", content)
             .put("font", 0)
         if (isGroup) o.put("group_id", rootPeerUid.toLongOrNull() ?: 0L)
         return o
     }
 
-    private fun getMsg(p: JSONObject, epoch: Long): JSONObject {
+    private suspend fun getMsg(p: JSONObject, epoch: Long): JSONObject {
         val msgService = KernelGate.msgService() ?: return Ob.notReady("get_msg(msgService)")
         if (!KernelGate.isEpochCurrent(epoch)) return Ob.notReady("get_msg")
         val messageId = optIntParam(p, "message_id")
@@ -438,7 +457,7 @@ object MsgActions {
         } catch (t: Throwable) {
             return Ob.failed(Ob.RC_KERNEL_ERROR, "getMsgsByMsgId 调用失败: " + t.javaClass.simpleName)
         }
-        val res = result.await(Config.kernelTimeoutMs)
+        val res = ActionSuspension.waitFor(result, Config.kernelTimeoutMs)
             ?: return Ob.failed(Ob.RC_TIMEOUT, "getMsgsByMsgId 超时")
         if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("get_msg")
         if (res.code != 0) {
