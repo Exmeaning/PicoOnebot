@@ -241,13 +241,34 @@ object MsgCodec {
         }
 
         T_MFACE -> e.marketFaceElement?.let {
+            val facePath = listOf(it.staticFacePath, it.dynamicFacePath)
+                .filterNotNull()
+                .map { path -> java.io.File(path) }
+                .firstOrNull { file -> file.isFile }
+            var faceUrl = ""
+            if (facePath != null) {
+                try {
+                    val tokenPath = MediaFiles.publish(facePath, expectedEpoch)
+                    if (tokenPath != null) {
+                        faceUrl = pico.onebot.action.MediaActions.baseUrl() + tokenPath
+                    }
+                } catch (t: Throwable) {
+                    PicoLog.w("mface publish failed: " + t.message)
+                }
+            }
+            val emojiId = it.emojiId ?: ""
+            val cdnUrl = if (emojiId.length >= 4) {
+                "https://i.gtimg.cn/club/item/parcel/item/${emojiId.take(2)}/$emojiId/200x200.png"
+            } else ""
             seg(
                 "mface",
                 JSONObject()
-                    .put("emoji_id", it.emojiId ?: "")
+                    .put("emoji_id", emojiId)
                     .put("emoji_package_id", it.emojiPackageId)
                     .put("summary", it.faceName ?: "")
                     .put("key", it.key ?: "")
+                    .put("url", faceUrl.ifBlank { cdnUrl })
+                    .put("path", facePath?.absolutePath ?: "")
             )
         }
 
