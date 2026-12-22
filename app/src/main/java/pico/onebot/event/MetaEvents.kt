@@ -93,6 +93,7 @@ object MetaEvents {
                 }
                 if (!running || heartbeatThread !== me) return
                 try {
+                    pico.onebot.core.HeapHistory.sample()
                     lastHeartbeatAt = System.currentTimeMillis()
                     EventBus.post(
                         Ob.event("meta_event")

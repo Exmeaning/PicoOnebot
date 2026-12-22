@@ -4,7 +4,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * 发送侧令牌桶:降低风控面,也防上游插件刷屏把会话打死。
- * 超限时**排队等待**而不是丢弃(调用方本来就在自己的动作线程上)。
+ * WS 等待令牌时释放动作线程，HTTP 使用同步等待。
  *
  * 速率可热改:值由 [permitsPerSec] 这个取值器在每次 acquire 时现取,
  * 而不是构造时冻结。改完 WebUI 设置立刻生效。
@@ -19,7 +19,13 @@ class RateLimiter(private val permitsPerSec: () -> Int) {
     /** 上一次生效的速率,用于在速率变化时把桶容量同步过去。 */
     private var lastRate: Int = permitsPerSec()
 
-    fun acquire(maxWaitMs: Long = 10_000): Boolean {
+    fun acquire(maxWaitMs: Long = 10_000): Boolean =
+        acquireWith(maxWaitMs) { ActionSuspension.sleep(it) }
+
+    internal suspend fun acquireSuspending(maxWaitMs: Long = 10_000): Boolean =
+        acquireWith(maxWaitMs) { ActionSuspension.pause(it) }
+
+    private inline fun acquireWith(maxWaitMs: Long, pause: (Long) -> Boolean): Boolean {
         if (permitsPerSec() <= 0) return true
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs.coerceAtLeast(0L))
         while (true) {
@@ -44,16 +50,12 @@ class RateLimiter(private val permitsPerSec: () -> Int) {
                 }
                 val remainNs = deadlineNs - nowNs
                 if (remainNs <= 0L) return false
-                val needMs = ((1.0 - allowance) / rate * 1000.0).toLong().coerceAtLeast(10L)
+                val needMs = kotlin.math.ceil((1.0 - allowance) / rate * 1000.0).toLong().coerceAtLeast(10L)
                 val remainMs = (remainNs / 1_000_000L).coerceAtLeast(1L)
                 sleepMs = minOf(needMs, remainMs)
             }
-            try {
-                Thread.sleep(sleepMs)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
-            }
+            // 恢复线程繁忙时可能晚于排队截止时间，不能消耗下一次发送的令牌。
+            if (!pause(sleepMs) || System.nanoTime() - deadlineNs >= 0L) return false
         }
     }
 }

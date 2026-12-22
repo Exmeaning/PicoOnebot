@@ -646,6 +646,44 @@ class ProcNetTcpAwkFilterTests(unittest.TestCase):
 class PicoRestartTests(unittest.TestCase):
     """Regression tests for docker/pico-restart.sh timestamp re-sampling & mv -T safety (R3-P2-11, R3-P2-14)."""
 
+    def test_restart_idle_refresh_and_request_between_refreshes(self) -> None:
+        restart_script = REPO_ROOT / "docker" / "pico-restart.sh"
+        with tempfile.TemporaryDirectory() as td:
+            script = r"""
+                . "$1"
+                restart_dir="$2"
+                restart_ready="$2/ready"
+                restart_request="$2/request"
+                log() { :; }
+                date() { echo "$now"; }
+                sleep() { :; }
+                am() { echo "$1"; }
+                restart_write_ready() { echo "ready $now"; : > "$restart_ready"; }
+                now=1700000000
+                restart_tick
+                now=1700000003
+                restart_tick
+                now=1700000006
+                restart_tick
+                now=1700000009
+                restart_tick
+                rm "$restart_ready"
+                now=1700000012
+                restart_tick
+                now=1700000015
+                echo "$now" > "$restart_request"
+                restart_tick
+                now=1700000018
+                restart_tick
+                test ! -e "$restart_ready"
+            """
+            result = subprocess.run(["sh", "-ec", script, "sh", str(restart_script), td],
+                                    capture_output=True, text=True, check=True, timeout=5)
+            self.assertEqual(result.stdout.splitlines(), [
+                "ready 1700000000", "ready 1700000009", "ready 1700000012",
+                "ready 1700000015", "force-stop", "start",
+            ])
+
     def test_restart_tick_resamples_now_after_reading_request_across_second_boundary(self) -> None:
         restart_script = REPO_ROOT / "docker" / "pico-restart.sh"
         with tempfile.TemporaryDirectory(prefix="pico-restart-clock-") as td:
@@ -895,6 +933,19 @@ EOF
 
 
 class ShellAndYamlValidationTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("sh"), "Requires sh")
+    def test_headless_preserves_explicit_dimensions(self):
+        source = (REPO_ROOT / "docker/pico-entrypoint.sh").read_text()
+        body = source[source.index("has_boot_prop()"):source.index("no_adb_rc=")]
+        for mode in ("0", "1"):
+            output = subprocess.check_output(
+                ["sh", "-c", body + 'printf "%s\\n" "$@"', "test", "androidboot.redroid_width=512"],
+                env={**os.environ, "PICO_HEADLESS": mode}, text=True,
+            ).splitlines()
+            self.assertIn("androidboot.redroid_width=512", output)
+            self.assertNotIn("androidboot.redroid_width=720", output)
+            self.assertEqual("androidboot.redroid_fps=15" in output, mode == "1")
+
     @unittest.skipIf(os.name == "nt", "Requires POSIX shell/awk")
     def test_all_shell_scripts_pass_syntax_check(self) -> None:
         scripts = sorted(

@@ -137,6 +137,7 @@ object PicoBoot {
         }
         PicoLog.i("PicoOnebot $VERSION booting, process=" + (currentProcessName() ?: "?"))
 
+        pico.onebot.core.CacheBudget.install(ctx.applicationContext ?: ctx)
         MsgIdStore.load()
         UinUidStore.load()
 

@@ -18,6 +18,11 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object MsgListenerProxy {
 
+    private val inboundCost = pico.onebot.core.LatencyWindow(128)
+    private val updateCost = pico.onebot.core.LatencyWindow(128)
+    fun callbackStats() = org.json.JSONObject()
+        .put("receive", inboundCost.stats()).put("update", updateCost.stats())
+
     private val callCounts = ConcurrentHashMap<String, AtomicLong>()
 
     @Volatile
@@ -69,10 +74,10 @@ object MsgListenerProxy {
         private fun dispatch(name: String, args: Array<out Any?>?) {
             when (name) {
                 "onRecvMsg", "onMsgInfoListAdd", "onRecvOnlineFileMsg", "onFileMsgCome" ->
-                    records(args)?.let { MsgPipeline.onIncoming(name, it, epoch) }
+                    records(args)?.let { inboundCost.measure { MsgPipeline.onIncoming(name, it, epoch) } }
 
                 "onMsgInfoListUpdate" ->
-                    records(args)?.let { MsgPipeline.onUpdate(it, epoch) }
+                    records(args)?.let { updateCost.measure { MsgPipeline.onUpdate(it, epoch) } }
 
                 "onAddSendMsg" ->
                     (args?.getOrNull(0) as? MsgRecord)?.let { MsgPipeline.onSelfSent(it, epoch) }

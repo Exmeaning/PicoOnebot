@@ -1,11 +1,11 @@
 package pico.onebot.action
 
-import android.util.Base64
 import org.json.JSONObject
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
 import pico.onebot.kernel.KernelGate
 import pico.onebot.media.MediaDownloader
+import pico.onebot.media.MediaBase64
 import pico.onebot.media.MediaFiles
 import pico.onebot.media.MediaRefStore
 import pico.onebot.msg.MsgCodec
@@ -35,7 +35,10 @@ object MediaActions {
         ActionRouter.register("get_media") { p -> fetch(p, "media") }
     }
 
-    private fun viaUrl(ref: MediaRefStore.Ref, kind: String, why: String, timeoutMs: Long): File? {
+    private data class DownloadKey(val epoch: Long, val url: String, val name: String)
+    private val downloads = pico.onebot.media.InFlight<DownloadKey, File>()
+
+    private fun viaUrl(ref: MediaRefStore.Ref, kind: String, why: String, timeoutMs: Long, epoch: Long): File? {
         // 直链来自收到的消息内容,登记时已按腾讯媒体 CDN 白名单过滤;这里再挡一次,
         // 防止以后别的登记路径漏了过滤,让伪造的直链经 get_image 去请求内网地址
         if (!pico.onebot.msg.CodecRules.isTrustedMediaUrl(ref.url)) {
@@ -44,7 +47,9 @@ object MediaActions {
         }
         val f = try {
             // 严格模式:跳转后的每一跳也得是腾讯媒体 CDN,且不许解析到内网
-            MediaFiles.resolve(ref.url, ref.fileName, trustedMediaOnly = true, timeoutMs = timeoutMs)
+            downloads.run(DownloadKey(epoch, ref.url, ref.fileName), timeoutMs) {
+                MediaFiles.resolve(ref.url, ref.fileName, trustedMediaOnly = true, timeoutMs = timeoutMs)
+            }
         } catch (t: Throwable) {
             PicoLog.w("url download failed for " + ref.fileName, t)
             null
@@ -110,7 +115,7 @@ object MediaActions {
         val urlFirst = ref.inForward && ref.url.isNotEmpty()
         if (urlFirst) {
             val timeout = remainingMs(Config.mediaDownloadTimeoutMs)
-            if (timeout > 0L) f = viaUrl(ref, kind, "直链优先", timeout)
+            if (timeout > 0L) f = viaUrl(ref, kind, "直链优先", timeout, epoch)
             if (!KernelGate.isEpochCurrent(epoch)) {
                 return Ob.sessionChanged("get_$kind")
             }
@@ -139,7 +144,7 @@ object MediaActions {
         // 其余媒体保持原来的顺序:内核下载为主,失败了才用直链兜底。
         if (f == null && !urlFirst && ref.url.isNotEmpty()) {
             val timeout = remainingMs(Config.mediaDownloadTimeoutMs)
-            if (timeout > 0L) f = viaUrl(ref, kind, "直链回退", timeout)
+            if (timeout > 0L) f = viaUrl(ref, kind, "直链回退", timeout, epoch)
         }
         if (!KernelGate.isEpochCurrent(epoch)) {
             return Ob.sessionChanged("get_$kind")
@@ -173,7 +178,7 @@ object MediaActions {
                 )
             } else {
                 try {
-                    data.put("base64", Base64.encodeToString(f.readBytes(), Base64.NO_WRAP))
+                    data.put("base64", f.inputStream().use { MediaBase64.encode(it, fileLen, MAX_BASE64_RESPONSE_BYTES) })
                 } catch (t: Throwable) {
                     PicoLog.w("base64 encode failed for " + f.name, t)
                 }

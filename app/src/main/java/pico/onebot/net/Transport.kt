@@ -2,6 +2,7 @@ package pico.onebot.net
 
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
+import pico.onebot.core.Performance
 import pico.onebot.event.MetaEvents
 import pico.onebot.kernel.KernelGate
 import java.util.ArrayDeque
@@ -157,26 +158,41 @@ object Transport {
      * @return 是否至少投递给了一个可接收事件的 WS 消费者。
      */
     fun broadcast(text: String, isMeta: Boolean): Boolean {
-        synchronized(lock) {
-            val now = System.nanoTime()
-            if (replayBuffer.isNotEmpty()) pruneExpiredLocked(now)
-            var delivered = false
-            for (c in conns) {
-                if (c.closed) {
-                    boundSelfId.remove(c)
-                    if (conns.remove(c)) {
-                        PicoLog.i("ws closed: " + c.tag + " total=" + conns.size)
+        val start = System.nanoTime()
+        // 先为每个对端排好序，再在锁外唤醒。即使后续对端异常，也要通知已入队的写线程。
+        val wakes = ArrayList<WsConn.Queued>(conns.size)
+        try {
+            synchronized(lock) {
+                val now = System.nanoTime()
+                Performance.transportLock.record(now - start)
+                if (replayBuffer.isNotEmpty()) pruneExpiredLocked(now)
+                var delivered = false
+                val shared = OutboundText(text)
+                for (c in conns) {
+                    if (c.closed) {
+                        boundSelfId.remove(c)
+                        if (conns.remove(c)) {
+                            PicoLog.i("ws closed: " + c.tag + " total=" + conns.size)
+                        }
+                        continue
                     }
-                    continue
+                    if (!c.wantsEvents) continue
+                    val queuedAt = System.nanoTime()
+                    val ok = c.enqueue(shared, wakes)
+                    val elapsed = System.nanoTime() - queuedAt
+                    c.broadcastEnqueue.record(elapsed)
+                    Performance.enqueue.record(elapsed)
+                    if (ok) {
+                        delivered = true
+                    }
                 }
-                if (c.wantsEvents && c.sendText(text)) {
-                    delivered = true
+                if (!delivered && Config.enabled && !isMeta) {
+                    enqueueReplayLocked(text, now)
                 }
+                return delivered
             }
-            if (!delivered && Config.enabled && !isMeta) {
-                enqueueReplayLocked(text, now)
-            }
-            return delivered
+        } finally {
+            for (item in wakes) item.wake()
         }
     }
 
@@ -317,6 +333,10 @@ object Transport {
     /** 某个网络配置项当前真正挂着的对端数量(WebUI 的在线灯只认这个,不认 enabled)。 */
     fun peers(ownerId: String): Int =
         if (ownerId.isEmpty()) 0 else conns.count { !it.closed && it.ownerId == ownerId }
+
+    fun enqueueStats() = org.json.JSONArray().apply {
+        for (c in conns) if (c.wantsEvents) put(c.stats())
+    }
 
     fun describe(): List<String> = conns.map {
         it.tag + "(" + it.role + (if (it.overflowCount() > 0) ", overflow=" + it.overflowCount() else "") + ")"

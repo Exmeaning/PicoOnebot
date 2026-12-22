@@ -7,6 +7,7 @@ import com.tencent.qqnt.kernel.nativeinterface.ReplyElement
 import com.tencent.qqnt.kernel.nativeinterface.TextElement
 import org.json.JSONArray
 import org.json.JSONObject
+import pico.onebot.core.Performance
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
 import pico.onebot.kernel.KernelGate
@@ -406,13 +407,21 @@ object MsgCodec {
 
     /** segments → CQ 码字符串(raw_message)。 */
     fun toCq(segments: JSONArray): String {
+        if (segments.length() == 1) {
+            val only = segments.optJSONObject(0)
+            if (only?.optString("type") == "text") {
+                val data = only.optJSONObject("data") ?: return ""
+                val text = optNonNullString(data, "text")
+                if ('&' !in text && '[' !in text && ']' !in text) return text
+            }
+        }
         val sb = StringBuilder()
         for (i in 0 until segments.length()) {
             val s = segments.optJSONObject(i) ?: continue
             val type = optNonNullString(s, "type")
             val data = s.optJSONObject("data") ?: JSONObject()
             if (type == "text") {
-                sb.append(escapeText(optNonNullString(data, "text")))
+                appendEscaped(sb, optNonNullString(data, "text"), false)
                 continue
             }
             sb.append("[CQ:").append(type)
@@ -420,19 +429,52 @@ object MsgCodec {
             while (keys.hasNext()) {
                 val k = keys.next()
                 if (data.isNull(k)) continue
-                sb.append(",").append(k).append("=").append(escapeParam(optNonNullString(data, k)))
+                sb.append(',').append(k).append('=')
+                appendEscaped(sb, optNonNullString(data, k), true)
             }
             sb.append("]")
         }
         return sb.toString()
     }
 
-    private fun escapeText(s: String) = s.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;")
-    private fun escapeParam(s: String) = escapeText(s).replace(",", "&#44;")
-    private fun unescapeText(s: String) =
-        s.replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&")
-    private fun unescapeParam(s: String) =
-        s.replace("&#44;", ",").replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&")
+    private fun appendEscaped(out: StringBuilder, s: String, param: Boolean) {
+        var start = 0
+        for (i in s.indices) {
+            val entity = when (s[i]) {
+                '&' -> "&amp;"
+                '[' -> "&#91;"
+                ']' -> "&#93;"
+                ',' -> if (param) "&#44;" else continue
+                else -> continue
+            }
+            out.append(s, start, i).append(entity)
+            start = i + 1
+        }
+        out.append(s, start, s.length)
+    }
+
+    // 只解一层，&amp;#91; 必须保留为字面量 &#91;。
+    private fun unescape(s: String, param: Boolean = false): String {
+        var i = s.indexOf('&')
+        if (i < 0) return s
+        val out = StringBuilder(s.length)
+        var start = 0
+        while (i >= 0) {
+            val decoded = when {
+                s.startsWith("&amp;", i) -> '&'
+                s.startsWith("&#91;", i) -> '['
+                s.startsWith("&#93;", i) -> ']'
+                param && s.startsWith("&#44;", i) -> ','
+                else -> null
+            }
+            if (decoded != null) {
+                out.append(s, start, i).append(decoded)
+                start = i + 5
+            }
+            i = s.indexOf('&', maxOf(start, i + 1))
+        }
+        return out.append(s, start, s.length).toString()
+    }
 
     private fun isValidCqType(type: String): Boolean {
         if (type.isEmpty()) return false
@@ -456,50 +498,50 @@ object MsgCodec {
 
     fun parseCq(text: String): JSONArray {
         val arr = JSONArray()
-        var i = 0
-        val buf = StringBuilder()
-        while (i < text.length) {
-            val start = text.indexOf("[CQ:", i)
-            if (start < 0) {
-                buf.append(text, i, text.length)
-                break
+        var textStart = 0
+        var search = 0
+        // 保留未识别的整段文本。遇到嵌套开括号直接继续，避免对同一个后缀反复找闭括号。
+        while (true) {
+            val start = text.indexOf("[CQ:", search)
+            if (start < 0) break
+            val body = start + 4
+            var end = body
+            var comma = -1
+            while (end < text.length && text[end] != ']' && text[end] != '[') {
+                if (text[end] == ',' && comma < 0) comma = end
+                end++
             }
-            val end = text.indexOf(']', start + 4)
-            if (end < 0) {
-                buf.append(text, i, text.length)
-                break
-            }
-            val innerOpen = text.indexOf('[', start + 4)
-            if (innerOpen in (start + 4) until end) {
-                buf.append(text, i, innerOpen)
-                i = innerOpen
+            if (end == text.length) break
+            if (text[end] == '[') {
+                search = end
                 continue
             }
-            val body = text.substring(start + 4, end)
-            val comma = body.indexOf(',')
-            val type = if (comma < 0) body else body.substring(0, comma)
-            if (!isValidCqType(type)) {
-                buf.append(text, i, end + 1)
-                i = end + 1
-                continue
-            }
-            buf.append(text, i, start)
-            if (buf.isNotEmpty()) {
-                arr.put(seg("text", JSONObject().put("text", unescapeText(buf.toString()))))
-                buf.setLength(0)
+            search = end + 1
+            val type = text.substring(body, if (comma < 0) end else comma)
+            if (!isValidCqType(type)) continue
+            if (start > textStart) {
+                arr.put(seg("text", JSONObject().put("text", unescape(text.substring(textStart, start)))))
             }
             val data = JSONObject()
-            if (comma >= 0 && comma + 1 < body.length) {
-                val parts = body.substring(comma + 1).split(",")
-                for (kv in parts) {
-                    val eq = kv.indexOf('=')
-                    if (eq > 0) data.put(kv.substring(0, eq), unescapeParam(kv.substring(eq + 1)))
+            if (comma >= 0) {
+                var key = comma + 1
+                var eq = -1
+                for (pos in key..end) {
+                    if (pos == end || text[pos] == ',') {
+                        if (eq > key) data.put(text.substring(key, eq), unescape(text.substring(eq + 1, pos), true))
+                        key = pos + 1
+                        eq = -1
+                    } else if (text[pos] == '=' && eq < 0) {
+                        eq = pos
+                    }
                 }
             }
             arr.put(seg(type, data))
-            i = end + 1
+            textStart = search
         }
-        if (buf.isNotEmpty()) arr.put(seg("text", JSONObject().put("text", unescapeText(buf.toString()))))
+        if (textStart < text.length) {
+            arr.put(seg("text", JSONObject().put("text", unescape(text.substring(textStart)))))
+        }
         return arr
     }
 
@@ -699,13 +741,10 @@ object MsgCodec {
         rec: MsgRecord, member: pico.onebot.kernel.GroupMemberCache.Member?, isSelfRec: Boolean, epoch: Long
     ): String {
         if (rec.chatType == 2) return groupNickname(rec, member, epoch)
-        val candidates = listOf(
-            rec.sendNickName,
-            rec.sendMemberName,
-            rec.sendRemarkName,
-            if (!isSelfRec && rec.chatType != 2) rec.peerName else null
-        )
-        val direct = candidates.firstOrNull { !it.isNullOrEmpty() }
+        val direct = rec.sendNickName?.takeIf { it.isNotEmpty() }
+            ?: rec.sendMemberName?.takeIf { it.isNotEmpty() }
+            ?: rec.sendRemarkName?.takeIf { it.isNotEmpty() }
+            ?: rec.peerName?.takeIf { !isSelfRec && it.isNotEmpty() }
         if (direct != null) {
             // 逐条消息里的名字是弱来源:群名片不该盖掉好友备注,只在没值时补齐
             NickStore.feedIfAbsent(rec.senderUid, direct, epoch)
@@ -750,7 +789,7 @@ object MsgCodec {
         UinUidStore.feed(rec.senderUid, rec.senderUin, expectedEpoch = expectedEpoch)
         if (rec.chatType == 1) UinUidStore.feed(rec.peerUid, rec.peerUin, expectedEpoch = expectedEpoch)
 
-        val segments = toSegments(rec.elements, rec, expectedEpoch = expectedEpoch)
+        val segments = Performance.decode.measure { toSegments(rec.elements, rec, expectedEpoch = expectedEpoch) }
         if (!KernelGate.isEpochCurrent(expectedEpoch)) return null
         if (segments.length() == 0) return null
         // senderUin 为 0 且 uid 映射还没热时,至少认得出"是我自己发的"或私聊对端,
@@ -773,34 +812,39 @@ object MsgCodec {
                 }
             }
         }
-        val peerUin = if (rec.peerUin > 0) rec.peerUin else UinUidStore.uin(rec.peerUid, expectedEpoch)
+        val groupCode = if (rec.chatType == 2) rec.peerUid?.toLongOrNull() else null
+        val peerUin = groupCode ?: if (rec.peerUin > 0) rec.peerUin else UinUidStore.uin(rec.peerUid, expectedEpoch)
         if (!KernelGate.isEpochCurrent(expectedEpoch)) return null
         // 自发消息在 onAddSendMsg 时就会经管线走到这里(report_self_message 默认开),那时的 msgSeq
         // 还是服务端未确认的占位值,可能恰好等于会话里另一条消息的真 seq;不能让它抢占 bySeq 索引,
         // 真 seq 由确认后的 updateSeq 补写(见 MsgIdStore.assign 的 seqUnconfirmed)。
         val isSelfRec = isSelf || (senderUin > 0L && senderUin == KernelGate.selfUin())
-        val entry = MsgIdStore.assignForEpoch(
-            rec.msgId, rec.msgSeq, rec.chatType, rec.peerUid ?: "", senderUin, rec.msgTime,
-            seqUnconfirmed = isSelfRec && rec.sendStatus != pico.onebot.kernel.SendTracker.SEND_STATUS_OK,
-            expectedEpoch = expectedEpoch
-        ) ?: return null
+        val entry = Performance.mapping.measure {
+            MsgIdStore.assignForEpoch(
+                rec.msgId, rec.msgSeq, rec.chatType, rec.peerUid ?: "", senderUin, rec.msgTime,
+                seqUnconfirmed = isSelfRec && rec.sendStatus != pico.onebot.kernel.SendTracker.SEND_STATUS_OK,
+                expectedEpoch = expectedEpoch
+            )
+        } ?: return null
 
+        val format = Config.messageFormat
+        val raw = Performance.cq.measure { toCq(segments) }
         val body = JSONObject()
             .put("message_id", entry.messageId)
             .put("message_seq", rec.msgSeq)
             .put("real_id", entry.messageId)
             .put("time", if (rec.msgTime > 0L) rec.msgTime else (System.currentTimeMillis() / 1000L))
             .put("user_id", senderUin)
-            .put("message", formatted(segments))
-            .put("raw_message", toCq(segments))
+            .put("message", if (format == "string") raw else segments)
+            .put("raw_message", raw)
             .put("font", 0)
-            .put("message_format", Config.messageFormat)
+            .put("message_format", format)
             .put("post_type", "message")
 
         if (rec.chatType == 2) {
             body.put("message_type", "group")
                 .put("sub_type", "normal")
-                .put("group_id", rec.peerUid?.toLongOrNull() ?: peerUin)
+                .put("group_id", peerUin)
                 // OneBot 11 群消息必带 anonymous,非匿名为 null;缺字段时部分框架的模型校验会报错
                 .put("anonymous", JSONObject.NULL)
         } else {
@@ -814,8 +858,9 @@ object MsgCodec {
         // 记录里没有发送者的群内角色和昵称,只能查缓存。**这里不等内核**:没命中就先按 member 发,
         // 后台补到之后同一个人的下一条消息就是对的(见 GroupMemberStore)。
         val member = if (rec.chatType == 2) {
-            val groupCode = rec.peerUid?.toLongOrNull() ?: peerUin
-            pico.onebot.kernel.GroupMemberStore.resolve(groupCode, rec.senderUid, senderUin, expectedEpoch)
+            Performance.sender.measure {
+                pico.onebot.kernel.GroupMemberStore.resolve(peerUin, rec.senderUid, senderUin, expectedEpoch)
+            }
         } else {
             null
         }
