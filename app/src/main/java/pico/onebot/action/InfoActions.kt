@@ -61,6 +61,7 @@ object InfoActions {
         ActionRouter.register("get_group_info") { p -> groupInfo(p) }
         ActionRouter.register("get_group_member_list") { p -> memberList(p) }
         ActionRouter.register("get_group_member_info") { p -> memberInfo(p) }
+        ActionRouter.registerSession("get_group_shut_list") { p, epoch -> groupShutList(p, epoch) }
         ActionRouter.register("get_stranger_info") { p -> strangerInfo(p) }
         // 不少框架把好友信息单独走一个 action,行为与 get_stranger_info 一致
         ActionRouter.register("get_friend_info") { p -> strangerInfo(p) }
@@ -258,6 +259,23 @@ object InfoActions {
             PicoLog.w("group $code member list still short after force, got=" + arr.length() + " expected=$expected")
         }
         return Ob.ok(arr)
+    }
+
+    /**
+     * 常见扩展 `get_group_shut_list`（NapCat / LLOneBot 同名）。
+     *
+     * 直接调 getGroupShutUpMemberList 在 watch QQ 9.0.7 上实测：IOperateCallback
+     * 不回调，onShutUpMemberListChanged 收到的 group 是 0、列表为空（无法按群匹配）。
+     * 因此改从已正常工作的完整群成员列表里筛选 shutUpTime，数据来源与
+     * get_group_member_list 一致，也不会增加新的 listener 等待路径。
+     */
+    private fun groupShutList(p: JSONObject, epoch: Long): JSONObject {
+        val resp = memberList(p)
+        if (!KernelGate.isEpochCurrent(epoch)) return Ob.sessionChanged("get_group_shut_list")
+        if (resp.optInt("retcode", -1) != 0) return resp
+        val nowSec = System.currentTimeMillis() / 1000L
+        val list = resp.optJSONArray("data") ?: JSONArray()
+        return Ob.ok(GroupShutListRules.filter(list, nowSec))
     }
 
     /**
