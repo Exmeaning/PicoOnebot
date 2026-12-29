@@ -16,6 +16,7 @@ import pico.onebot.media.MediaBuilder
 import pico.onebot.media.MediaDownloader
 import pico.onebot.media.MediaFiles
 import pico.onebot.media.MediaRefStore
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -28,6 +29,15 @@ import java.util.concurrent.atomic.AtomicLong
  * 绝不静默丢内容。
  */
 object MsgCodec {
+
+    private val mfaceIdPattern = Regex("^[0-9a-fA-F]{32}$")
+
+    internal fun marketFaceCdnUrl(emojiId: String): String {
+        val id = emojiId.trim().lowercase(Locale.ROOT)
+        return if (mfaceIdPattern.matches(id)) {
+            "https://i.gtimg.cn/club/item/parcel/item/${id.take(2)}/$id/200x200.png"
+        } else ""
+    }
 
     // NT elementType
     const val T_TEXT = 1
@@ -240,25 +250,7 @@ object MsgCodec {
         }
 
         T_MFACE -> e.marketFaceElement?.let {
-            val facePath = listOf(it.staticFacePath, it.dynamicFacePath)
-                .filterNotNull()
-                .map { path -> java.io.File(path) }
-                .firstOrNull { file -> file.isFile }
-            var faceUrl = ""
-            if (facePath != null) {
-                try {
-                    val tokenPath = MediaFiles.publish(facePath, expectedEpoch)
-                    if (tokenPath != null) {
-                        faceUrl = pico.onebot.action.MediaActions.baseUrl() + tokenPath
-                    }
-                } catch (t: Throwable) {
-                    PicoLog.w("mface publish failed: " + t.message)
-                }
-            }
             val emojiId = it.emojiId ?: ""
-            val cdnUrl = if (emojiId.length >= 4) {
-                "https://i.gtimg.cn/club/item/parcel/item/${emojiId.take(2)}/$emojiId/200x200.png"
-            } else ""
             seg(
                 "mface",
                 JSONObject()
@@ -266,8 +258,7 @@ object MsgCodec {
                     .put("emoji_package_id", it.emojiPackageId)
                     .put("summary", it.faceName ?: "")
                     .put("key", it.key ?: "")
-                    .put("url", faceUrl.ifBlank { cdnUrl })
-                    .put("path", facePath?.absolutePath ?: "")
+                    .put("url", marketFaceCdnUrl(emojiId))
             )
         }
 
