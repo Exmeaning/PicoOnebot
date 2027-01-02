@@ -6,6 +6,7 @@ import pico.onebot.kernel.KernelGate
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 
 /**
  * QQ 群网页 CGI 的最小客户端。
@@ -27,21 +28,30 @@ internal object QunWeb {
     internal fun isAllowedDomain(domain: String): Boolean =
         domain == "qq.com" || QQ_HOST_NAME.matches(domain)
 
-    fun credentials(domain: String): Credentials {
+    internal fun isQzoneDomain(domain: String): Boolean =
+        domain == "qzone.qq.com" || domain.endsWith(".qzone.qq.com")
+
+    fun credentials(domain: String, epoch: Long): Credentials {
+        if (!isAllowedDomain(domain)) throw IllegalStateException("域名不允许")
+        if (!KernelGate.isEpochCurrent(epoch)) throw IllegalStateException("会话已切换")
         val runtime = mqq.app.MobileQQ.sMobileQQ?.peekAppRuntime()
             ?: throw IllegalStateException("AppRuntime 未就绪")
         if (!runtime.isLogin) throw IllegalStateException("账号未登录")
         val manager = runtime.getManager(2) as? mqq.manager.TicketManager
             ?: throw IllegalStateException("拿不到 TicketManager")
-        val selfUin = KernelGate.selfUin().toString()
+        val selfUinValue = KernelGate.selfUin()
+        if (selfUinValue <= 0L) throw IllegalStateException("当前账号 UIN 无效")
+        val selfUin = selfUinValue.toString()
         val accounts = listOfNotNull(runtime.currentUin, runtime.account)
             .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val account = accounts.firstOrNull { it == selfUin }
             ?: throw IllegalStateException("AppRuntime 当前账号与 KernelGate 不一致")
         val skey = runCatching { manager.getSkey(account) }.getOrNull().orEmpty()
         val realSkey = runCatching { manager.getRealSkey(account) }.getOrNull().orEmpty()
+        if (!KernelGate.isEpochCurrent(epoch)) throw IllegalStateException("会话已切换")
         val chosen = skey.ifBlank { realSkey }
         val pskey = localPskey(runtime, account, domain)
+        if (!KernelGate.isEpochCurrent(epoch)) throw IllegalStateException("会话已切换")
         if (chosen.isBlank() && pskey.isBlank()) throw IllegalStateException("skey 与 pskey 均为空")
 
         val jar = LinkedHashMap<String, String>()
@@ -50,7 +60,7 @@ internal object QunWeb {
         if (chosen.isNotBlank()) jar["skey"] = chosen
         if (pskey.isNotBlank()) jar["p_skey"] = pskey
         val bknKey = when {
-            domain.contains("qzone.qq.com") && pskey.isNotBlank() -> pskey
+            isQzoneDomain(domain) && pskey.isNotBlank() -> pskey
             chosen.isNotBlank() -> chosen
             pskey.isNotBlank() -> pskey
             else -> throw IllegalStateException("skey 为空，无法计算 bkn")
@@ -63,8 +73,8 @@ internal object QunWeb {
     }
 
     /** 只读群文件列表；返回 OneBot 习惯的 `{files:[...], folders:[...]}`。 */
-    fun groupFiles(groupId: Long, folderId: String, startIndex: Int, count: Int): JSONObject {
-        val credentials = credentials("qun.qq.com")
+    fun groupFiles(groupId: Long, folderId: String, startIndex: Int, count: Int, epoch: Long): JSONObject {
+        val credentials = credentials("qun.qq.com", epoch)
         val query = URLEncoder.encode(folderId, "UTF-8")
         val url = "https://pan.qun.qq.com/cgi-bin/group_file/get_file_list?" +
             "gc=$groupId&bkn=${credentials.bkn}&folder_id=$query" +
@@ -83,8 +93,8 @@ internal object QunWeb {
     }
 
     /** 群文件搜索（Web 只读）；返回 files/total/is_end。 */
-    fun searchGroupFiles(groupId: Long, keyword: String, count: Int): JSONObject {
-        val credentials = credentials("qun.qq.com")
+    fun searchGroupFiles(groupId: Long, keyword: String, count: Int, epoch: Long): JSONObject {
+        val credentials = credentials("qun.qq.com", epoch)
         val keywordQuery = URLEncoder.encode(keyword, "UTF-8")
         val url = "https://pan.qun.qq.com/cgi-bin/group_file/search_file?" +
             "key_word=$keywordQuery&search_type=0&app_id=4&count=$count&src=qpan" +
@@ -110,8 +120,8 @@ internal object QunWeb {
      * 2=群聊之火，3=群聊炽焰，5=冒尖小春笋。旧 honorlist 页面的
      * window.__INITIAL_STATE__ 已经不存在，因此不能直接照搬那套解析。
      */
-    fun groupHonorInfo(groupId: Long, type: String): JSONObject {
-        val credentials = credentials("qun.qq.com")
+    fun groupHonorInfo(groupId: Long, type: String, epoch: Long): JSONObject {
+        val credentials = credentials("qun.qq.com", epoch)
         val referer = "https://qun.qq.com/interactive/qunhonor?gc=$groupId"
         val json = httpGetJson(
             "https://qun.qq.com/cgi-bin/qunapp/honor_get?gc=$groupId&bkn=${credentials.bkn}",
@@ -121,10 +131,42 @@ internal object QunWeb {
         val code = if (json.has("retcode")) json.optInt("retcode", -1) else json.optInt("cgicode", -1)
         if (code != 0) throw IllegalStateException("qunapp/honor_get 失败 code=$code: ${json.optString("msg", "")}")
         val data = json.optJSONObject("data") ?: JSONObject()
-        val hasAnyHonor = data.optJSONObject("current_talkative") != null ||
-            data.optJSONObject("current_emotion") != null ||
-            (data.optJSONArray("current_continuous")?.length() ?: 0) > 0
-        val names = if (hasAnyHonor) groupMemberNames(groupId, credentials) else emptyMap()
+        val names = if (honorNeedsNames(type, data)) groupMemberNames(groupId, credentials) else emptyMap()
+        return buildHonorInfo(groupId, type, data, names)
+    }
+
+    internal fun honorTypeOf(type: String): String =
+        type.trim().lowercase(Locale.ROOT).ifEmpty { "all" }
+
+    /** 只有目标 type 确实存在 uin > 0 的荣誉项时才值得多发一次成员列表请求。 */
+    internal fun honorNeedsNames(type: String, data: JSONObject): Boolean {
+        val which = honorTypeOf(type)
+        val all = which == "all"
+        fun hasUin(raw: JSONObject?): Boolean = raw != null && raw.optLong("uin", 0L) > 0L
+        if ((all || which == "talkative") && hasUin(data.optJSONObject("current_talkative"))) return true
+        if ((all || which == "emotion") && hasUin(data.optJSONObject("current_emotion"))) return true
+        val wanted = when (which) {
+            "performer" -> setOf(2)
+            "legend" -> setOf(3)
+            "strong_newbie" -> setOf(5)
+            "all" -> setOf(2, 3, 5)
+            else -> emptySet()
+        }
+        if (wanted.isEmpty()) return false
+        val continuous = data.optJSONArray("current_continuous") ?: return false
+        for (i in 0 until continuous.length()) {
+            val raw = continuous.optJSONObject(i) ?: continue
+            if (raw.optInt("continuous_type", 0) in wanted && hasUin(raw)) return true
+        }
+        return false
+    }
+
+    internal fun buildHonorInfo(
+        groupId: Long,
+        type: String,
+        data: JSONObject,
+        names: Map<Long, String>
+    ): JSONObject {
         fun mapped(raw: JSONObject?): JSONObject? {
             if (raw == null) return null
             val uin = raw.optLong("uin", 0L)
@@ -136,7 +178,15 @@ internal object QunWeb {
                 .put("description", "")
                 .put("day_count", raw.optInt("day_count", 0))
         }
-        val talkative = mapped(data.optJSONObject("current_talkative"))
+        val which = honorTypeOf(type)
+        val all = which == "all"
+        val wantTalkative = all || which == "talkative"
+        val wantPerformer = all || which == "performer"
+        val wantLegend = all || which == "legend"
+        val wantEmotion = all || which == "emotion"
+        val wantNewbie = all || which == "strong_newbie"
+
+        val talkative = if (wantTalkative) mapped(data.optJSONObject("current_talkative")) else null
         val talkativeList = JSONArray()
         if (talkative != null) talkativeList.put(talkative)
         val performer = JSONArray()
@@ -145,27 +195,29 @@ internal object QunWeb {
         val continuous = data.optJSONArray("current_continuous") ?: JSONArray()
         for (i in 0 until continuous.length()) {
             val raw = continuous.optJSONObject(i) ?: continue
-            val item = mapped(raw) ?: continue
-            when (raw.optInt("continuous_type", 0)) {
-                2 -> performer.put(item)
-                3 -> legend.put(item)
-                5 -> newbie.put(item)
-            }
+            val target = when (raw.optInt("continuous_type", 0)) {
+                2 -> if (wantPerformer) performer else null
+                3 -> if (wantLegend) legend else null
+                5 -> if (wantNewbie) newbie else null
+                else -> null
+            } ?: continue
+            target.put(mapped(raw) ?: continue)
         }
-        val emotion = mapped(data.optJSONObject("current_emotion"))
+        val emotion = if (wantEmotion) mapped(data.optJSONObject("current_emotion")) else null
         val emotionList = JSONArray()
         if (emotion != null) emotionList.put(emotion)
-        val which = type.ifBlank { "all" }.lowercase()
-        val all = which == "all"
         return JSONObject()
             .put("group_id", groupId)
-            .put("current_talkative", if (all || which == "talkative") talkative ?: JSONObject.NULL else JSONObject.NULL)
-            .put("talkative_list", if (all || which == "talkative") talkativeList else JSONArray())
-            .put("performer_list", if (all || which == "performer") performer else JSONArray())
-            .put("legend_list", if (all || which == "legend") legend else JSONArray())
-            .put("emotion_list", if (all || which == "emotion") emotionList else JSONArray())
-            .put("strong_newbie_list", if (all || which == "strong_newbie") newbie else JSONArray())
+            .put("current_talkative", talkative ?: JSONObject.NULL)
+            .put("talkative_list", honorListOrEmpty(wantTalkative, talkativeList))
+            .put("performer_list", honorListOrEmpty(wantPerformer, performer))
+            .put("legend_list", honorListOrEmpty(wantLegend, legend))
+            .put("emotion_list", honorListOrEmpty(wantEmotion, emotionList))
+            .put("strong_newbie_list", honorListOrEmpty(wantNewbie, newbie))
     }
+
+    private fun honorListOrEmpty(wanted: Boolean, list: JSONArray): JSONArray =
+        if (wanted) list else JSONArray()
 
     private fun groupMemberNames(groupId: Long, credentials: Credentials): Map<Long, String> {
         val out = HashMap<Long, String>()
