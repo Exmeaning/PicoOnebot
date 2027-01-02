@@ -2,6 +2,7 @@ package pico.onebot.action
 
 import com.tencent.qqnt.kernel.nativeinterface.*
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -289,5 +290,146 @@ class SessionActionsTest {
                 assertTrue(replies.isEmpty())
             }
         } finally { SendTracker.reset() }
+    }
+
+    @Test
+    fun extraActionsRejectInvalidParametersBeforeResolveOrNetwork() {
+        val calls = mutableListOf<String>()
+        val group = mock<IKernelGroupService> { name, _ -> calls.add("group.$name"); error(name) }
+        val msg = mock<IKernelMsgService> { name, _ -> calls.add("msg.$name"); error(name) }
+        session { when (it) {
+            "getGroupService" -> group
+            "getMsgService" -> msg
+            else -> null
+        } }
+        val addCases = listOf(
+            JSONObject().put("file", "file:///definitely/not/exists").put("package_id", 1.5),
+            JSONObject().put("file", "file:///definitely/not/exists").put("package_id", 4294967296L),
+            JSONObject().put("file", "file:///definitely/not/exists").put("package_id", JSONObject.NULL),
+            JSONObject().put("file", "file:///definitely/not/exists").put("file_size", 0),
+            JSONObject().put("file", "file:///definitely/not/exists").put("file_size", 1.5),
+            JSONObject().put("file", "file:///definitely/not/exists").put("file_size", 20L * 1024 * 1024 + 1),
+            JSONObject().put("file", "file:///definitely/not/exists").put("is_mark_face", JSONObject.NULL),
+            JSONObject().put("file", "file:///definitely/not/exists").put("is_origin", "yes")
+        )
+        for (params in addCases) {
+            assertEquals(
+                params.toString(),
+                Ob.RC_BAD_PARAM,
+                ActionRouter.call("add_custom_face", params).getInt("retcode")
+            )
+        }
+        for (count in listOf<Any>(0, 1.5, 4294967297L, JSONObject.NULL)) {
+            assertEquals(
+                "get_group_system_msg count=$count",
+                Ob.RC_BAD_PARAM,
+                ActionRouter.call("get_group_system_msg", JSONObject().put("count", count)).getInt("retcode")
+            )
+            assertEquals(
+                "get_essence_msg_list count=$count",
+                Ob.RC_BAD_PARAM,
+                ActionRouter.call(
+                    "get_essence_msg_list",
+                    JSONObject().put("group_id", 333).put("count", count)
+                ).getInt("retcode")
+            )
+        }
+        val deleteCases = listOf(
+            JSONObject().put("res_id", 1.5),
+            JSONObject().put("res_id", 123),
+            JSONObject().put("res_id", JSONObject.NULL),
+            JSONObject().put("ids", JSONArray().put("ok").put(123)),
+            JSONObject().put("ids", JSONArray().put("ok").put(JSONObject.NULL)),
+            JSONObject().put("ids", JSONArray().put("ok").put(""))
+        )
+        for (params in deleteCases) {
+            assertEquals(
+                params.toString(),
+                Ob.RC_BAD_PARAM,
+                ActionRouter.call("delete_custom_face", params).getInt("retcode")
+            )
+        }
+        for (domain in listOf<Any>("evil.com/a.qq.com", "qun.qq.com.evil.com", JSONObject.NULL, 1)) {
+            val params = JSONObject().put("domain", domain)
+            assertEquals(
+                params.toString(),
+                Ob.RC_BAD_PARAM,
+                ActionRouter.call("get_cookies", params).getInt("retcode")
+            )
+        }
+        assertTrue(calls.toString(), calls.isEmpty())
+    }
+
+    @Test
+    fun deleteCustomFaceUsesStrictIdsAndDropsResultAfterSwitch() {
+        var captured: List<String>? = null
+        val msg = mock<IKernelMsgService> { name, args ->
+            check(name == "deleteFavEmoji")
+            @Suppress("UNCHECKED_CAST")
+            captured = ArrayList(args[0] as List<String>)
+            switchAccount()
+            (args[1] as IOperateCallback).onResult(0, "")
+            Unit
+        }
+        session { if (it == "getMsgService") msg else null }
+        val params = JSONObject()
+            .put("res_id", " r1 ")
+            .put("ids", JSONArray().put("r2").put(" r3 "))
+        assertSwitched(ActionRouter.call("delete_custom_face", params))
+        assertEquals(listOf("r2", "r3", "r1"), captured)
+    }
+
+    @Test
+    fun setGroupWholeBanDefaultsEnableAndRejectsNonBoolean() {
+        var captured: Boolean? = null
+        val group = mock<IKernelGroupService> { name, args ->
+            check(name == "setGroupShutUp")
+            captured = args[1] as Boolean
+            (args[2] as IOperateCallback).onResult(0, "")
+            Unit
+        }
+        session { if (it == "getGroupService") group else null }
+        assertEquals(
+            0,
+            ActionRouter.call("set_group_whole_ban", JSONObject().put("group_id", 333)).getInt("retcode")
+        )
+        assertEquals(true, captured)
+        captured = null
+        assertEquals(
+            0,
+            ActionRouter.call(
+                "set_group_whole_ban",
+                JSONObject().put("group_id", 333).put("enable", false)
+            ).getInt("retcode")
+        )
+        assertEquals(false, captured)
+        for (bad in listOf<Any>("yes", 1, JSONObject.NULL)) {
+            val reply = ActionRouter.call(
+                "set_group_whole_ban",
+                JSONObject().put("group_id", 333).put("enable", bad)
+            )
+            assertEquals("enable=$bad", Ob.RC_BAD_PARAM, reply.getInt("retcode"))
+        }
+    }
+
+    @Test
+    fun switchDuringGroupSystemMsgCallbackDiscards() {
+        val group = mock<IKernelGroupService> { name, args ->
+            check(name == "getSingleScreenNotifiesV2")
+            val callback = args[4] as IGetGroupSingleScreenNotifiesCallback
+            switchAccount()
+            callback.onResult(
+                0L,
+                0L,
+                false,
+                arrayListOf<GroupNotifyMsg>(),
+                arrayListOf<GroupNotifyTemplateItem>()
+            )
+            Unit
+        }
+        session { if (it == "getGroupService") group else null }
+        assertSwitched(
+            ActionRouter.call("get_group_system_msg", JSONObject().put("count", 10))
+        )
     }
 }
