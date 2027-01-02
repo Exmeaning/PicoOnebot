@@ -3,6 +3,8 @@ package pico.onebot.kernel
 import com.tencent.qqnt.kernel.nativeinterface.IGroupMemberListCallback
 import com.tencent.qqnt.kernel.nativeinterface.MemberInfo
 import org.json.JSONObject
+import pico.onebot.core.CacheBudget
+import pico.onebot.core.TextCache
 import pico.onebot.core.Config
 import pico.onebot.core.PicoLog
 import java.util.Locale
@@ -36,7 +38,7 @@ object GroupMemberStore {
     private const val PENDING_CAP = 2_000
 
     private const val BATCH_MAX = 30
-    private const val DEBOUNCE_MS = 1_500L
+    private const val DEBOUNCE_MS = 2_500L
     private const val MIN_GAP_MS = 1_500L
 
     const val ROLE_OWNER = "owner"
@@ -50,9 +52,16 @@ object GroupMemberStore {
      * 群成员资料里的昵称是手表上能拿到的唯一来源;名片只对某个群成立,不能冒充昵称,所以单独存。
      */
     private const val NICK_CAP = 20_000
-    private val nicks = object : LinkedHashMap<String, String>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > NICK_CAP
+    private val nicks = TextCache(NICK_CAP, CacheBudget.GROUP_NICKS)
+
+    internal fun cacheBytes() = synchronized(nicks) { nicks.bytes }
+    internal fun trimMemory() {
+        core.trim()
+        synchronized(nicks) {
+            nicks.trim(nicks.bytes / 2)
+        }
     }
+
 
     private val wake = Semaphore(0)
     private val workerStarted = AtomicBoolean(false)
@@ -163,6 +172,7 @@ object GroupMemberStore {
         if (uids.isEmpty() || !KernelGate.ready) return
         val svc = KernelGate.groupService() ?: return
         if (!KernelGate.isEpochCurrent(epoch)) return
+        val startedAt = System.nanoTime()
         lookupCalls.incrementAndGet()
         lookupUids.addAndGet(uids.size.toLong())
         try {
@@ -170,6 +180,7 @@ object GroupMemberStore {
             svc.getMemberInfoForMqq(
                 groupCode, ArrayList(uids), false,
                 IGroupMemberListCallback { code, msg, result ->
+                    pico.onebot.core.Performance.lookup.record(System.nanoTime() - startedAt)
                     try {
                         if (code != 0) {
                             lookupFailed.incrementAndGet()
@@ -199,6 +210,7 @@ object GroupMemberStore {
         .put("hits", hits.get())
         .put("misses", misses.get())
         .put("pending", core.pendingCount())
+        .put("lookup_cancelled", core.cancelledCount())
         .put("lookup_calls", lookupCalls.get())
         .put("lookup_uids", lookupUids.get())
         .put("lookup_fed", lookupFed.get())

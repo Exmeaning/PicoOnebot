@@ -74,4 +74,29 @@ class RateLimiterTest {
         assertFalse("Interrupted wait must return false", acquired.get())
         assertTrue("RateLimiter must restore thread interrupt flag", flagRestored.get())
     }
+
+    @Test fun suspendedWaitersShareBudgetWithSyncCallersAndExpire() {
+        val limiter = RateLimiter(1)
+        assertTrue(limiter.acquire(0))
+        val replies = java.util.concurrent.LinkedBlockingQueue<Boolean>()
+        repeat(16) {
+            ActionSuspension.start({ limiter.acquireSuspending(80) }) { replies.add(it.getOrThrow()) }
+        }
+        assertFalse(limiter.acquire(0))
+        repeat(16) { assertTrue(replies.poll(2, TimeUnit.SECONDS) == false) }
+        assertTrue(replies.isEmpty())
+        ActionSuspension.start({ limiter.acquireSuspending(2000) }) { replies.add(it.getOrThrow()) }
+        assertTrue(replies.poll(3, TimeUnit.SECONDS) == true)
+        assertFalse(limiter.acquire(0))
+    }
+
+    @Test fun synchronousCallerRetainsInterruptDuringSuspendingApi() {
+        val limiter = RateLimiter(1)
+        assertTrue(limiter.acquire(0))
+        Thread.currentThread().interrupt()
+        try {
+            assertFalse(ActionSuspension.sync { limiter.acquireSuspending(1000) })
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally { Thread.interrupted() }
+    }
 }

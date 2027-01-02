@@ -246,14 +246,18 @@ class WsFrameTest {
         }
 
         // 7 位 / 16 位 / 64 位长度编码的每个边界,加掩码与不加掩码各走一遍
-        for (size in listOf(0, 1, 125, 126, 127, 65_535, 65_536, 16 * 1024, 16 * 1024 + 1, 200_000)) {
+        for (size in listOf(0, 1, 125, 126, 127, 65_535, 65_536, 65_537, 131_072, 16 * 1024, 16 * 1024 + 1, 200_000)) {
             val payload = ByteArray(size) { (it * 31 + size and 0xFF).toByte() }
             for (masked in listOf(true, false)) {
                 val out = CountingStream()
                 WsFrame.write(out, WsFrame.OP_BIN, payload, mask = masked)
 
-                // 加掩码的帧和不超过 16 KiB 的帧必须一次写完;更大的不加掩码帧允许帧头、负载各一次
-                val expectedWrites = if (masked || size <= 16 * 1024) 1 else 2
+                // 小帧保持单次写，大掩码帧分块写，但接收端仍应只解出一帧。
+                val expectedWrites = when {
+                    masked -> maxOf(1, (size + 65_535) / 65_536)
+                    size <= 16 * 1024 -> 1
+                    else -> 2
+                }
                 assertEquals("size=$size masked=$masked", expectedWrites, out.writes)
 
                 val wire = out.toByteArray()

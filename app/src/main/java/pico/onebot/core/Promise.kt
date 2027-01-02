@@ -20,11 +20,28 @@ class Promise<T> {
     @Volatile
     private var result: T? = null
 
+    private var listeners: MutableList<(T?) -> Unit>? = null
+
+    internal fun whenComplete(listener: (T?) -> Unit) {
+        synchronized(this) {
+            if (latch.count != 0L) {
+                val callbacks = listeners ?: ArrayList<(T?) -> Unit>(1).also { listeners = it }
+                callbacks.add(listener)
+                return
+            }
+        }
+        listener(result)
+    }
+
     /** 多次 resolve 只有第一次生效。 */
     fun resolve(value: T?) {
         if (resolved.compareAndSet(false, true)) {
             result = value
-            latch.countDown()
+            val callbacks = synchronized(this) {
+                latch.countDown()
+                listeners.also { listeners = null }
+            }
+            callbacks?.forEach { it(value) }
         }
     }
 

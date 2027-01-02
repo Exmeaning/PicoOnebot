@@ -32,6 +32,15 @@ object PicoLog {
     }
 
     private val ring = ArrayDeque<Entry>()
+    private var ringBytes = 0L
+    private fun cost(e: Entry) = 96L + e.msg.length * 2L
+    private fun discardOldest() { ringBytes -= cost(ring.removeFirst()) }
+    internal fun cacheBytes() = synchronized(ring) { ringBytes }
+    internal fun trimMemory() = synchronized(ring) {
+        val keep = minOf(256, ring.size / 2)
+        while (ring.size > keep) discardOldest()
+    }
+
     private val seq = AtomicLong()
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     private val listeners = CopyOnWriteArrayList<(Entry) -> Unit>()
@@ -92,8 +101,12 @@ object PicoLog {
         }
         val entry = Entry(seq.incrementAndGet(), System.currentTimeMillis(), level, TAG, safe)
         synchronized(ring) {
-            while (ring.size >= RING_CAP) ring.pollFirst()
-            ring.addLast(entry)
+            val weight = cost(entry)
+            if (weight <= CacheBudget.LOGS) {
+                while (ring.size >= RING_CAP || ringBytes + weight > CacheBudget.LOGS) discardOldest()
+                ring.addLast(entry)
+                ringBytes += weight
+            }
         }
         for (l in listeners) {
             try { l(entry) } catch (ignored: Throwable) {}
@@ -125,9 +138,13 @@ object PicoLog {
 
     private fun entriesInternal(limit: Int): List<Entry> {
         synchronized(ring) {
-            val all = ArrayList(ring)
-            if (all.size <= limit) return all
-            return all.subList(all.size - limit, all.size)
+            val count = limit.coerceIn(0, ring.size)
+            if (count == ring.size) return ArrayList(ring)
+            val recent = ArrayList<Entry>(count)
+            val it = ring.descendingIterator()
+            repeat(count) { _ -> recent.add(it.next()) }
+            recent.reverse()
+            return recent
         }
     }
 

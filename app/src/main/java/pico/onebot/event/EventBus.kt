@@ -2,6 +2,7 @@ package pico.onebot.event
 
 import org.json.JSONObject
 import pico.onebot.core.Config
+import pico.onebot.core.Performance
 import pico.onebot.core.PicoLog
 import pico.onebot.kernel.KernelGate
 import pico.onebot.net.Transport
@@ -17,7 +18,9 @@ object EventBus {
     private val offerLock = Any()
 
     // 消息与通知可能在排队期间切号。生命周期事件没有所属账号，仍按原顺序投递。
-    private class QueuedEvent(val body: JSONObject, val epoch: Long?)
+    private class QueuedEvent(val body: JSONObject, val epoch: Long?) {
+        val queuedAt = System.nanoTime()
+    }
 
     private lateinit var queue: ArrayBlockingQueue<QueuedEvent>
 
@@ -48,7 +51,10 @@ object EventBus {
         }
     }
 
+    private val batched = AtomicLong()
+
     private fun pump() {
+        val batch = ArrayList<QueuedEvent>(16)
         while (running) {
             val queued = try {
                 queue.take()
@@ -60,27 +66,42 @@ object EventBus {
                 PicoLog.w("event bus take failed", t)
                 continue
             }
-            try {
-                val e = queued.body
-                val text = e.toString()
-                if (queued.epoch != null && !KernelGate.isEpochCurrent(queued.epoch)) continue
-                val isMeta = e.optString("post_type") == "meta_event"
-                val wsDelivered = Transport.broadcast(text, isMeta)
-                val hasHttpConsumer = pico.onebot.net.HttpReporter.targetCount() > 0
-                pico.onebot.net.HttpReporter.offer(text)
-                val hasConsumers = wsDelivered || hasHttpConsumer
-                if (hasConsumers) {
-                    delivered.incrementAndGet()
-                    if (!isMeta && PicoLog.debugEnabled) PicoLog.d("event -> " + brief(e))
-                } else {
-                    noConsumer.incrementAndGet()
-                    if (!isMeta) {
-                        PicoLog.w("event has no active WS/HTTP consumer: " + brief(e))
-                    }
-                }
-            } catch (t: Throwable) {
-                PicoLog.w("event dispatch failed", t)
+            dispatchOne(queued)
+            // 只合并已经到达的积压，不等待下一条。每条独立检查会话和处理异常。
+            if (queue.isNotEmpty()) {
+                val count = queue.drainTo(batch, 16)
+                batched.addAndGet(count.toLong())
+                for (i in 0 until count) dispatchOne(batch[i])
+                batch.clear()
             }
+        }
+    }
+
+    private fun dispatchOne(queued: QueuedEvent) {
+        val start = System.nanoTime()
+        Performance.eventQueue.record(start - queued.queuedAt)
+        try {
+            val e = queued.body
+            val text = Performance.serialize.measure { e.toString() }
+            if (queued.epoch != null && !KernelGate.isEpochCurrent(queued.epoch)) return
+            val isMeta = e.optString("post_type") == "meta_event"
+            val wsDelivered = Performance.broadcast.measure { Transport.broadcast(text, isMeta) }
+            val hasHttpConsumer = pico.onebot.net.HttpReporter.targetCount() > 0
+            pico.onebot.net.HttpReporter.offer(text)
+            val hasConsumers = wsDelivered || hasHttpConsumer
+            if (hasConsumers) {
+                delivered.incrementAndGet()
+                if (!isMeta && PicoLog.debugEnabled) PicoLog.d("event -> " + brief(e))
+            } else {
+                noConsumer.incrementAndGet()
+                if (!isMeta) {
+                    PicoLog.w("event has no active WS/HTTP consumer: " + brief(e))
+                }
+            }
+        } catch (t: Throwable) {
+            PicoLog.w("event dispatch failed", t)
+        } finally {
+            Performance.dispatch.record(System.nanoTime() - start)
         }
     }
 
@@ -96,6 +117,7 @@ object EventBus {
     }
 
     fun stats(): JSONObject = JSONObject()
+        .put("batched", batched.get())
         .put("posted", posted.get())
         .put("delivered", delivered.get())
         .put("no_consumer", noConsumer.get())

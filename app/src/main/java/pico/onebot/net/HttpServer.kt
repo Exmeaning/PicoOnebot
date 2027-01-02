@@ -5,10 +5,11 @@ import org.json.JSONException
 import org.json.JSONObject
 import pico.onebot.action.ActionRouter
 import pico.onebot.core.Config
+import pico.onebot.core.ActionSuspension
+import pico.onebot.core.Performance
 import pico.onebot.core.PicoLog
 import pico.onebot.proto.Ob
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
@@ -24,7 +25,6 @@ import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.SynchronousQueue
@@ -99,21 +99,9 @@ class HttpServer(
         const val MAX_CONNS_PER_IP = 16
         const val MAX_UNAUTH_INFLIGHT = 16
 
-        val actionThreadSeq = AtomicInteger()
         val connThreadSeq = AtomicInteger()
-        // core 与 max 相等是有意的:ThreadPoolExecutor 只有在队列**塞满**之后才会超过 core 开新线程,
-        // 以前写成 (8, 16, 队列 256) 时 max 实际上形同虚设 —— 8 个慢动作(发送在等限速令牌、
-        // 取媒体在等内核回调)就能让所有连接上的动作排队。空闲线程由 allowCoreThreadTimeOut 回收。
-        val actionExecutor = ThreadPoolExecutor(
-            16,
-            16,
-            60L,
-            TimeUnit.SECONDS,
-            ArrayBlockingQueue(256),
-            ThreadFactory { r ->
-                Thread(r, "pico-ws-act-" + actionThreadSeq.incrementAndGet()).apply { isDaemon = true }
-            }
-        ).apply { allowCoreThreadTimeOut(true) }
+        val dispatch = ActionDispatch()
+        val inFlight = java.util.concurrent.Semaphore(64)
     }
 
     private val connExecutor = ThreadPoolExecutor(
@@ -695,19 +683,52 @@ class HttpServer(
     /** 收到一条动作请求文本(正向 WS / 反向 WS 共用);派发到工作线程池避免阻塞 WS 读循环。 */
     fun onActionText(conn: WsConn, text: String) {
         if (!conn.wantsActions || conn.closed) return
+        val queuedAt = System.nanoTime()
         try {
-            actionExecutor.execute {
+            val request = dispatch.parseSmall(text)
+            val executor = dispatch.executor(request)
+            executor.execute {
+                Performance.actionQueue.record(System.nanoTime() - queuedAt)
                 try {
                     if (conn.closed) return@execute
-                    val reply = handleActionJson(text)
-                    if (reply != null && !conn.closed) conn.sendText(reply.toString())
+                    if (executor === dispatch.local) {
+                        val reply = Performance.action.measure { handleActionJson(text, request, ActionRouter::call) }
+                        if (reply != null && !conn.closed) conn.sendText(reply.toString())
+                        return@execute
+                    }
+                    if (!inFlight.tryAcquire()) {
+                        val err = Ob.failed(10001, "action executor busy")
+                        val req = request ?: runCatching { JSONObject(text) }.getOrNull()
+                        if (req != null) {
+                            if (isEventOrReply(req)) return@execute
+                            withEcho(err, req)
+                        }
+                        conn.sendText(err.toString())
+                        return@execute
+                    }
+                    // 帧作为参数传入，避免挂起期间闭包持有大段 base64 原文。
+                    ActionSuspension.start(text, { frame ->
+                        Performance.action.measure {
+                            handleActionJson(frame, request) { name, params -> ActionRouter.callWs(name, params) }
+                        }
+                    }) { result ->
+                        inFlight.release()
+                        try {
+                            val reply = result.getOrThrow()
+                            if (reply != null && !conn.closed) conn.sendText(reply.toString())
+                        } catch (t: Throwable) {
+                            PicoLog.w("ws action reply failed", t)
+                        }
+                    }
                 } catch (t: Throwable) {
                     PicoLog.w("ws action dispatch failed: " + t.message)
                 }
             }
         } catch (_: Throwable) {
             PicoLog.w("ws action queue full on " + conn.tag)
-            val echo = try { JSONObject(text).opt("echo") } catch (_: Throwable) { null }
+            val req = runCatching { JSONObject(text) }.getOrNull()
+            if (req != null && isEventOrReply(req)) return
+            val echo = req?.opt("echo")
             val err = Ob.failed(10001, "action executor busy")
             if (echo != null) err.put("echo", echo)
             if (!conn.closed) conn.sendText(err.toString())
@@ -911,38 +932,27 @@ class HttpServer(
         else -> "application/octet-stream"
     }
 
-    private fun readEmbeddedWebui(): ByteArray? {
-        return try {
-            val ctx = mqq.app.MobileQQ.sMobileQQ ?: return null
-            val stream: InputStream = ctx.assets?.open("pico/webui.html") ?: return null
-            stream.use { ins ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(32 * 1024)
-                var total = 0L
-                while (true) {
-                    val n = ins.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > MAX_STATIC_BYTES) return null
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
-            }
-        } catch (_: Throwable) {
-            null
-        }
+    private fun readEmbeddedWebui(): ByteArray? = EmbeddedWebui.shared.read {
+        mqq.app.MobileQQ.sMobileQQ?.assets?.open("pico/webui.html")
     }
 
     // ---------------- 共用 ----------------
 
     /** 解析一条 OneBot 动作请求(WS 文本帧),返回应带 echo 的响应。 */
-    fun handleActionJson(text: String): JSONObject? {
+    fun handleActionJson(text: String): JSONObject? = handleActionJson(text, null, ActionRouter::call)
+
+    private fun isEventOrReply(req: JSONObject): Boolean = req.optString("action", "").isEmpty() &&
+        (req.has("post_type") || (req.has("status") && req.has("retcode")))
+
+    private inline fun handleActionJson(
+        text: String, parsed: JSONObject?, call: (String, JSONObject) -> JSONObject
+    ): JSONObject? {
         return try {
-            val req = JSONObject(text)
+            val req = parsed ?: JSONObject(text)
             val action = req.optString("action", "")
             if (action.isEmpty()) {
                 // 对端发来的是事件或动作响应(没有 action 很正常),回它一个失败只会制造互相回包的环,照旧忽略
-                if (req.has("post_type") || (req.has("status") && req.has("retcode"))) return null
+                if (isEventOrReply(req)) return null
                 // 其余缺 action 的请求以前直接不回包,调用方只能干等到自己超时;现在明确回参数错误并带回 echo
                 return withEcho(Ob.failed(Ob.RC_BAD_PARAM, "missing action"), req)
             }
@@ -953,8 +963,10 @@ class HttpServer(
                 // params 写成数组/字符串等时以前静默当 {},动作拿着空参数去跑,错得更隐蔽
                 else -> return withEcho(Ob.failed(Ob.RC_BAD_PARAM, "params must be a JSON object"), req)
             }
-            val resp = ActionRouter.call(action, params)
-            withEcho(resp, req)
+            val echo = req.opt("echo")
+            val resp = call(action, params)
+            if (echo != null) resp.put("echo", echo)
+            resp
         } catch (t: Throwable) {
             PicoLog.w("bad action payload: " + t.message)
             Ob.failed(10001, "invalid request: " + t.message)

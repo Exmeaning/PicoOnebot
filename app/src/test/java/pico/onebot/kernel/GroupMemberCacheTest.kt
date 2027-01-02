@@ -175,4 +175,31 @@ class GroupMemberCacheTest {
         c.put(10L, "u2", "member", "", nowNs = 0L)
         assertEquals("", c.get(10L, "u2", nowNs = 1L).member?.nick)
     }
+
+    @Test fun pushAndDeleteCancelOnlyMatchingQueuedLookups() {
+        val c = cache()
+        for (uid in listOf("a", "b", "c")) c.get(1, uid, 1)
+        c.get(2, "a", 1)
+        c.put(1, "a", "admin", "", 2)
+        c.remove(1, "b")
+        assertEquals(2, c.pendingCount())
+        assertEquals(2L, c.cancelledCount())
+        assertEquals(1L to listOf("c"), c.takeBatch(30))
+        assertEquals(2L to listOf("a"), c.takeBatch(30))
+        assertNull(c.takeBatch(30))
+    }
+
+    @Test fun memoryTrimKeepsRecentMemberAndOutstandingLookup() {
+        val c = cache()
+        c.put(1, "a", "owner", "", 1)
+        c.put(1, "b", "admin", "", 1)
+        c.get(1, "a", 2)
+        c.get(1, "c", 2)
+        c.trim()
+        assertEquals(1, c.size())
+        assertEquals("owner", c.get(1, "a", 3, false).member?.role)
+        assertNull(c.get(1, "b", 3, false).member)
+        assertEquals(1L to listOf("c"), c.takeBatch(10))
+        assertFalse(c.get(1, "c", 3).scheduled)
+    }
 }

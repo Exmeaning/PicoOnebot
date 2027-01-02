@@ -166,6 +166,16 @@ has_boot_prop() {
 has_boot_prop "androidboot.hardware" "$@" || set -- androidboot.hardware=redroid "$@"
 has_boot_prop "qemu" "$@" || set -- qemu=1 "$@"
 
+# 低刷新率、低分辨率只在明确启用时设置。保留显式传入的每项参数。
+case "${PICO_HEADLESS:-0}" in
+    1|true|TRUE|yes|YES)
+        for _display_prop in androidboot.redroid_width=720 androidboot.redroid_height=1280 \
+            androidboot.redroid_dpi=320 androidboot.redroid_fps=15; do
+            has_boot_prop "${_display_prop%%=*}" "$@" || set -- "$@" "$_display_prop"
+        done
+        ;;
+esac
+
 # 可选禁用容器内无认证 root adbd (TCP 5555)：
 # PICO_ENABLE_ADB=0 时通过 boot 属性 + /system/etc/init/pico-no-adb.rc 在 Android init 层阻止 adbd 运行；
 # 默认保持 1（与 docker/compose.yml 仅绑定 127.0.0.1:5555 兼容），并在恢复启用时清理残留规则文件。

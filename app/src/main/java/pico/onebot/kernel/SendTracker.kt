@@ -42,6 +42,8 @@ object SendTracker {
     }
 
     fun onRecordSeen(record: MsgRecord, epoch: Long) {
+        // 期待回执的键在调用 sendMsg 前已经发布。普通收消息避免构造键和两次查表。
+        if (waiting.isEmpty() && confirmed.isEmpty()) return
         val key = Key(epoch, record.msgId)
         if (record.sendStatus == SEND_STATUS_OK && record.msgSeq != 0L) {
             confirmed[key]?.resolve(record)
@@ -56,6 +58,8 @@ object SendTracker {
      */
     fun awaitConfirmed(key: Key, timeoutMs: Long): MsgRecord? =
         confirmed[key]?.await(timeoutMs)
+
+    internal fun confirmation(key: Key): Promise<MsgRecord>? = confirmed[key]
 
     fun pending(): Int = waiting.size
 

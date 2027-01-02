@@ -1,6 +1,8 @@
 package pico.onebot.action
 
 import org.json.JSONObject
+import pico.onebot.core.ActionSuspension
+import pico.onebot.core.Performance
 import pico.onebot.core.PicoLog
 import pico.onebot.kernel.KernelGate
 import pico.onebot.proto.Ob
@@ -18,7 +20,32 @@ object ActionRouter {
 
     private val handlers = LinkedHashMap<String, Handler>()
 
+    private val suspending = HashMap<String, suspend (JSONObject) -> JSONObject>()
+
+    internal fun registerSuspending(name: String, handle: suspend (JSONObject, Long) -> JSONObject) {
+        val run: suspend (JSONObject) -> JSONObject = action@{ params ->
+            val epoch = KernelGate.currentEpoch()
+            if (!KernelGate.ready || !KernelGate.isEpochCurrent(epoch)) return@action Ob.notReady(name)
+            val result = handle(params, epoch)
+            if (KernelGate.isEpochCurrent(epoch)) result else Ob.sessionChanged(name)
+        }
+        register(name) { params -> ActionSuspension.sync { run(params) } }
+        suspending[name] = run
+    }
+
+    internal suspend fun callWs(action: String, params: JSONObject): JSONObject {
+        val name = canonical(action)
+        val handler = suspending[name] ?: return call(action, params)
+        return try {
+            Performance.measureAction(name) { handler(params) }
+        } catch (t: Throwable) {
+            PicoLog.e("action $name failed", t)
+            Ob.failed(Ob.RC_KERNEL_ERROR, t.javaClass.simpleName + ": " + t.message)
+        }
+    }
+
     fun register(name: String, handler: Handler) {
+        suspending.remove(name)
         handlers[name] = handler
     }
 
@@ -41,7 +68,7 @@ object ActionRouter {
         val h = handlers[name]
             ?: return Ob.failed(Ob.RC_UNSUPPORTED, "action 未实现: $action")
         return try {
-            h.handle(params)
+            Performance.measureAction(name) { h.handle(params) }
         } catch (t: Throwable) {
             PicoLog.e("action $name failed", t)
             Ob.failed(Ob.RC_KERNEL_ERROR, t.javaClass.simpleName + ": " + t.message)
@@ -49,7 +76,7 @@ object ActionRouter {
     }
 
     /** 兼容 `_async` 后缀与 `.` 分隔的变体写法。 */
-    private fun canonical(action: String): String {
+    internal fun canonical(action: String): String {
         var a = action.trim().trimStart('/')
         if (a.endsWith("_async")) a = a.substring(0, a.length - 6)
         if (a.endsWith("_rate_limited")) a = a.substring(0, a.length - 13)

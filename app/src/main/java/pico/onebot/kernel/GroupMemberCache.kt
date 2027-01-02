@@ -43,10 +43,23 @@ class GroupMemberCache(
     private val pending = LinkedHashMap<Long, LinkedHashSet<String>>()
     private var pendingCount = 0
 
+    private fun cancelPending(group: Long, uid: String) {
+        val bucket = pending[group] ?: return
+        if (!bucket.remove(uid)) return
+        pendingCount--
+        if (bucket.isEmpty()) pending.remove(group)
+        askedAtNs.remove(Key(group, uid))
+        cancelled++
+    }
+
+    private var cancelled = 0L
+    @Synchronized fun cancelledCount(): Long = cancelled
+
     @Synchronized
     fun put(group: Long, uid: String, role: String, title: String, nowNs: Long, nick: String = "") {
         if (group <= 0L || uid.isEmpty()) return
         val key = Key(group, uid)
+        cancelPending(group, uid)
         // 有些 MemberInfo 推送不带 nick(只改了名片/角色),别把之前拿到的昵称冲成空串
         val keepNick = if (nick.isEmpty()) members[key]?.nick ?: "" else nick
         members[key] = Member(role, title, nowNs, keepNick)
@@ -54,6 +67,7 @@ class GroupMemberCache(
 
     @Synchronized
     fun remove(group: Long, uid: String) {
+        cancelPending(group, uid)
         members.remove(Key(group, uid))
     }
 
@@ -97,6 +111,17 @@ class GroupMemberCache(
         pendingCount -= out.size
         if (bucket.isEmpty()) it.remove()
         return group to out
+    }
+
+    /** 内存紧张时只缩减可重查的成员快照，保留待查与重试限流。 */
+    @Synchronized
+    fun trim() {
+        val keep = members.size / 2
+        val it = members.entries.iterator()
+        while (members.size > keep && it.hasNext()) {
+            it.next()
+            it.remove()
+        }
     }
 
     @Synchronized
